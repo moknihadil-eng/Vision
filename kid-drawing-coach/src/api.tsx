@@ -7,9 +7,38 @@ import type {
   ItemsStatsResponse,
   UserSummary,
   AttemptHistoryItem,
+  StudentInsightsResponse,
 } from './types';
+import { consentedSnapshots } from './drawing/captureConsent';
+import type { Evaluation, Inspection, LabDrawing, ModelStatus, SaliencyMode } from './visionLabTypes';
 
-const API_BASE = 'http://localhost:8000';
+const API_BASE = (import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000').replace(/\/$/, '');
+
+export async function getModelStatus(signal: AbortSignal) {
+  return handleResponse<ModelStatus>(await fetch(`${API_BASE}/api/model/status`, { signal }));
+}
+
+async function labPost<T>(action: 'inspect', payload: object): Promise<T> {
+  const res = await fetch(`${API_BASE}/api/vision/${action}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    const detail = typeof body.detail === 'string' ? body.detail : body.detail?.[0]?.msg;
+    throw new Error(detail ?? `Vision Lab request failed (${res.status}).`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export function inspectDrawing(drawing: LabDrawing, layer: string, saliency: SaliencyMode) {
+  return labPost<Inspection>('inspect', { ...drawing, layer, saliency });
+}
+
+export async function getVisionEvaluation() {
+  return handleResponse<Evaluation>(await fetch(`${API_BASE}/api/vision/evaluation`));
+}
+
+export const visionPlotUrl = (name: string) => `${API_BASE}/api/vision/evaluation/plot/${encodeURIComponent(name)}`;
 
 async function handleResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -25,9 +54,23 @@ export async function createAttempt(
   const res = await fetch(`${API_BASE}/api/attempts`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      ...payload,
+      face_snapshots: consentedSnapshots(payload.face_expression_consent === true, payload.face_snapshots),
+    }),
   });
   return handleResponse<AttemptResponse>(res);
+}
+
+export async function getStudentInsights(userName: string): Promise<StudentInsightsResponse | null> {
+  const url = new URL(`${API_BASE}/api/insights/student`);
+  url.searchParams.set('user_name', userName);
+  const response = await fetch(url);
+  return response.status === 404 ? null : handleResponse<StudentInsightsResponse>(response);
+}
+
+export async function getFeatures() {
+  return handleResponse<{ experimental_expression: boolean }>(await fetch(`${API_BASE}/api/features`));
 }
 
 export async function getSummary(userName?: string): Promise<SummaryStats> {

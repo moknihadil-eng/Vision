@@ -1,0 +1,23 @@
+{
+  "architecture_version": 1,
+  "preprocessing_version": 2,
+  "checkpoint_sha256": "044f2559bb3296bb0783d13e928353addd01c5388fc28e3d414cc28b76738f88",
+  "input": {
+    "shape_chw": [
+      1,
+      28,
+      28
+    ],
+    "dtype": "float32",
+    "range": [
+      0,
+      1
+    ],
+    "foreground": "white",
+    "background": "black",
+    "content_size": 24,
+    "supersampling": 8,
+    "emnist_orientation": "transpose",
+    "trajectory": "aspect-preserving centered strokes using canvas dimensions"
+  }
+}

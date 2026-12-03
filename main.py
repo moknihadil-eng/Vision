@@ -1,15 +1,21 @@
 from datetime import datetime, date
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Annotated, Optional, List, Dict, Any
 
 import math
+import os
 import json
-import base64
+import hashlib
+import logging
+from pickle import UnpicklingError
 from io import BytesIO
 from pathlib import Path
 
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, StrictBool, model_validator
 
 from sqlalchemy import (
     create_engine,
@@ -26,12 +32,15 @@ from sqlalchemy.orm import declarative_base, relationship, sessionmaker, Session
 
 # --- Deep learning imports ---
 import torch
-import torch.nn as nn
-from torchvision import transforms
-from PIL import Image, ImageDraw
 
-import numpy as np
+from vision.preprocessing import CanvasDimensions, QUALITY_CHECKPOINT_NAME, TrajectoryPoint
+SCORING_VERSION = 'recognition-v2'
 
+from vision.model import CLASS_NAMES, LABEL_TO_INDEX, SHAPE_LABELS, QualityCNN, load_quality_checkpoint
+from vision.evaluation_view import read_evaluation
+from vision.explainability import checkpoint_info, cnn_input, legacy_saliency, predict_tensor
+from vision.lab_api import LabBodyLimit, create_vision_router, lab_limiter
+from vision.experimental_expression import ENABLED as FER_ENABLED, MAX_ENCODED_LENGTH, MAX_SNAPSHOTS, experimental_expression
 # ------------------------------------------------------------------------------------
 # PATHS & CONSTANTS
 # ------------------------------------------------------------------------------------
@@ -40,19 +49,15 @@ BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
 MODELS_DIR.mkdir(exist_ok=True)
 
-IMG_SIZE = 28
-NUM_LETTERS = 26
-SHAPE_LABELS = ["CIRCLE", "SQUARE", "TRIANGLE", "STAR"]
-NUM_SHAPES = len(SHAPE_LABELS)
-NUM_CLASSES = NUM_LETTERS + NUM_SHAPES
-
-QUALITY_MODEL_PATH = MODELS_DIR / "quality_cnn.pth"
+QUALITY_MODEL_PATH = MODELS_DIR / QUALITY_CHECKPOINT_NAME
+EVALUATION_DIR = BASE_DIR / Path(os.environ.get("KIDS_COACH_EVALUATION_DIR", "artifacts/evaluation"))
+logger = logging.getLogger("uvicorn.error")
 
 # ------------------------------------------------------------------------------------
 # DB CONFIG
 # ------------------------------------------------------------------------------------
 
-DATABASE_URL = "mysql+mysqlconnector://root:@localhost:3306/kidcoach"
+DATABASE_URL = os.environ.get("KIDS_COACH_DATABASE_URL", "mysql+mysqlconnector://root:@localhost:3306/kidcoach")
 
 engine = create_engine(DATABASE_URL, echo=False, future=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -129,13 +134,7 @@ Base.metadata.create_all(bind=engine)
 # Pydantic SCHEMAS
 # ------------------------------------------------------------------------------------
 
-class TrajectoryPoint(BaseModel):
-    x: float
-    y: float
-    t: float  # timestamp in seconds relative to start
-
-
-class AttemptCreate(BaseModel):
+class AttemptCreate(CanvasDimensions):
     user_name: str
     user_age: Optional[int] = None
 
@@ -148,16 +147,25 @@ class AttemptCreate(BaseModel):
     num_corrections: int = 0
     num_undos: int = 0
 
-    # Optional raw mood label from front
-    face_mood: Optional[str] = None  # HAPPY / NEUTRAL / SAD / etc.
+    face_mood: Optional[str] = None  # Accepted for legacy clients and ignored.
 
     # Optional final drawing snapshot
     drawing_base64: Optional[str] = None
 
     # Webcam face snapshots (data:image/png;base64,...)
-    face_snapshots: List[str] = Field(default_factory=list)
+    face_snapshots: List[Annotated[str, Field(max_length=MAX_ENCODED_LENGTH)]] = Field(
+        default_factory=list, max_length=MAX_SNAPSHOTS,
+    )
+    face_expression_consent: StrictBool = False
 
     trajectory: List[TrajectoryPoint] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def discard_unconsented_snapshots(cls, raw):
+        if isinstance(raw, dict) and "face_snapshots" in raw and raw.get("face_expression_consent") is not True:
+            return {**raw, "face_snapshots": []}
+        return raw
 
 
 class AttemptResponse(BaseModel):
@@ -167,6 +175,8 @@ class AttemptResponse(BaseModel):
     predicted_mood: Optional[str]
     stress_level: float
     coach_comment: Optional[str]
+    recognition: dict[str, str | float | None] | None = None
+    experimental_expression: str | None = None
 
 
 class SummaryStats(BaseModel):
@@ -175,6 +185,7 @@ class SummaryStats(BaseModel):
     avg_score: float
     success_rate: float
     mood_counts: Dict[str, int]
+    practice: dict[str, Any] = Field(default_factory=dict)
 
 
 class ProgressPoint(BaseModel):
@@ -183,6 +194,9 @@ class ProgressPoint(BaseModel):
     total_attempts: int
     total_time_seconds: float
     avg_stress_level: float
+    comparable_avg_score: float | None = None
+    comparable_attempts: int = 0
+    avg_interaction_difficulty: float | None = None
 
 
 class ProgressStats(BaseModel):
@@ -211,6 +225,7 @@ class UserSummary(BaseModel):
     avg_score: float
     avg_stress_level: float
     last_attempt_at: Optional[datetime]
+    comparable_avg_score: float | None = None
 
 
 class AttemptHistoryItem(BaseModel):
@@ -225,140 +240,56 @@ class AttemptHistoryItem(BaseModel):
     success: bool
     predicted_mood: Optional[str]
     stress_level: float
+    scoring_version: str = "legacy"
 
 
 # ------------------------------------------------------------------------------------
 # Drawing / Shakiness / Stress helpers
 # ------------------------------------------------------------------------------------
 
-def compute_shakiness(trajectory: List[TrajectoryPoint]) -> float:
-    if len(trajectory) < 3:
-        return 0.0
-
-    angles = []
-    for i in range(1, len(trajectory) - 1):
-        x1 = trajectory[i].x - trajectory[i - 1].x
-        y1 = trajectory[i].y - trajectory[i - 1].y
-        x2 = trajectory[i + 1].x - trajectory[i].x
-        y2 = trajectory[i + 1].y - trajectory[i].y
-
-        if (x1 == 0 and y1 == 0) or (x2 == 0 and y2 == 0):
-            continue
-
-        dot = x1 * x2 + y1 * y2
-        mag1 = math.hypot(x1, y1)
-        mag2 = math.hypot(x2, y2)
-        cos_theta = max(min(dot / (mag1 * mag2), 1.0), -1.0)
-        angle = math.acos(cos_theta)
-        angles.append(angle)
-
-    if not angles:
-        return 0.0
-
-    mean_angle = sum(angles) / len(angles)
-    var = sum((a - mean_angle) ** 2 for a in angles) / len(angles)
-    shakiness = math.sqrt(var)
-
-    return min(shakiness / math.pi, 1.0)
-
-
-def simple_emotion_to_stress(face_mood: Optional[str]) -> float:
-    if face_mood is None:
-        return 0.3
-
-    mood = face_mood.upper()
-    if mood in ("HAPPY", "CALM", "RELAXED"):
-        return 0.1
-    if mood in ("NEUTRAL", "SURPRISED"):
-        return 0.3
-    if mood in ("SAD", "CONFUSED"):
-        return 0.6
-    if mood in ("ANGRY", "FEAR", "DISGUST", "FRUSTRATED"):
-        return 0.8
-    return 0.3
-
-
-def score_quality_placeholder(item_type: str, item_label: str, trajectory: List[TrajectoryPoint]) -> float:
-    """
-    Simple readability score (0..100) based on path length.
-    """
-    if not trajectory:
-        return 0.0
-
-    length = 0.0
-    for i in range(1, len(trajectory)):
-        dx = trajectory[i].x - trajectory[i - 1].x
-        dy = trajectory[i].y - trajectory[i - 1].y
-        length += math.hypot(dx, dy)
-
-    base_score = length * 180.0  # scale up
-
-    if item_type.upper() == "LETTER":
-        if length < 0.3:
-            base_score *= 0.6
-        elif length > 1.5:
-            base_score *= 0.8
-
-    if length > 0.1:
-        base_score = max(base_score, 20.0)
-
-    return float(max(0.0, min(100.0, base_score)))
-
-
-# ------------------------------------------------------------------------------------
 # DEEP LEARNING: Quality CNN for letters/shapes
 # ------------------------------------------------------------------------------------
 
-class QualityCNN(nn.Module):
-    def __init__(self, num_classes: int = NUM_CLASSES):
-        super().__init__()
-        self.features = nn.Sequential(
-            nn.Conv2d(1, 32, kernel_size=3, padding=1),
-            nn.BatchNorm2d(32),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),  # 14x14
-            nn.Conv2d(32, 64, kernel_size=3, padding=1),
-            nn.BatchNorm2d(64),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),  # 7x7
-        )
-        self.classifier = nn.Sequential(
-            nn.Flatten(),
-            nn.Linear(64 * 7 * 7, 128),
-            nn.ReLU(inplace=True),
-            nn.Dropout(0.3),
-            nn.Linear(128, num_classes),
-        )
-
-    def forward(self, x):
-        x = self.features(x)
-        x = self.classifier(x)
-        return x
-
-
 _quality_model: Optional[QualityCNN] = None
 _quality_device = torch.device("cpu")
-_quality_transform = transforms.Compose(
-    [
-        transforms.Resize((IMG_SIZE, IMG_SIZE)),
-        transforms.ToTensor(),  # (H,W)->(1,H,W)
-    ]
-)
+_quality_checkpoint = checkpoint_info("missing")
+_quality_error: str | None = None
 
 
 def _load_quality_model():
-    global _quality_model
+    global _quality_model, _quality_checkpoint, _quality_error
+    _quality_model = None
+    _quality_checkpoint = checkpoint_info("missing", filename=QUALITY_MODEL_PATH.name)
+    _quality_error = None
     if not QUALITY_MODEL_PATH.exists():
-        print(f"[WARN] Quality model not found at {QUALITY_MODEL_PATH}. Using heuristic scoring only.")
-        _quality_model = None
+        _quality_error = "The active checkpoint file is missing."
+        logger.warning("Quality model not found at %s. Geometry scoring is available.", QUALITY_MODEL_PATH)
         return
 
-    model = QualityCNN(num_classes=NUM_CLASSES)
-    state_dict = torch.load(QUALITY_MODEL_PATH, map_location="cpu")
-    model.load_state_dict(state_dict)
-    model.eval()
-    _quality_model = model.to(_quality_device)
-    print(f"[INFO] Loaded quality model from {QUALITY_MODEL_PATH}")
+    try:
+        content = QUALITY_MODEL_PATH.read_bytes()
+        model, metadata = load_quality_checkpoint(BytesIO(content))
+        model.to(_quality_device)
+    except (OSError, RuntimeError, KeyError, ValueError, TypeError, EOFError, UnpicklingError) as error:
+        _quality_checkpoint = checkpoint_info("incompatible", filename=QUALITY_MODEL_PATH.name)
+        _quality_error = f"Checkpoint initialization failed ({type(error).__name__}). See the backend log for details."
+        logger.exception("Quality checkpoint initialization failed at %s. Geometry scoring is available.", QUALITY_MODEL_PATH)
+        return
+    _quality_model = model
+    config = metadata["training_config"]
+    _quality_checkpoint = checkpoint_info(
+        "available", filename=QUALITY_MODEL_PATH.name, sha256=hashlib.sha256(content).hexdigest(),
+        architecture_version=metadata["architecture_version"], best_epoch=metadata.get("best_epoch"),
+        training_protocol=config.get("protocol"), dataset_version=config.get("dataset_version"), seed=config.get("seed"),
+        training_torch=config.get("torch_version"), validation_macro_f1=metadata["validation_metrics"]["macro_f1"],
+    )
+    logger.info("Loaded quality model from %s", QUALITY_MODEL_PATH)
+
+
+def current_quality_checkpoint():
+    if _quality_model is None and _quality_checkpoint["status"] == "available":
+        return checkpoint_info("missing", filename=QUALITY_MODEL_PATH.name)
+    return _quality_checkpoint
 
 
 def canonical_shape_label(label: str) -> Optional[str]:
@@ -382,457 +313,52 @@ def letter_shape_to_class_index(item_type: str, item_label: str) -> Optional[int
     t = item_type.strip().upper()
 
     if t == "LETTER":
-        if not item_label:
-            return None
-        ch = item_label.strip().upper()[0]
-        if not ("A" <= ch <= "Z"):
-            return None
-        return ord(ch) - ord("A")
+        ch = item_label.strip().upper()[:1]
+        return LABEL_TO_INDEX.get(f"LETTER:{ch}")
 
     if t == "SHAPE":
         name = canonical_shape_label(item_label)
-        if name is None:
-            return None
-        return NUM_LETTERS + SHAPE_LABELS.index(name)
+        return LABEL_TO_INDEX.get(f"SHAPE:{name}")
 
     return None
-
-
-def render_trajectory_to_image(trajectory: List[TrajectoryPoint]) -> Image.Image:
-    """
-    Convert normalized trajectory points (x,y in [0,1]) to a 28x28 grayscale image.
-    Center + scale to look more like EMNIST strokes.
-    """
-    img = Image.new("L", (IMG_SIZE, IMG_SIZE), color=0)
-    if len(trajectory) < 2:
-        return img
-
-    xs = [p.x for p in trajectory]
-    ys = [p.y for p in trajectory]
-    min_x, max_x = min(xs), max(xs)
-    min_y, max_y = min(ys), max(ys)
-
-    width = max_x - min_x
-    height = max_y - min_y
-    if width <= 0 or height <= 0:
-        return img
-
-    margin = 2
-    target_size = IMG_SIZE - 2 * margin
-    scale = target_size / max(width, height)
-
-    bbox_width_px = width * scale
-    bbox_height_px = height * scale
-
-    offset_x = (IMG_SIZE - bbox_width_px) / 2.0
-    offset_y = (IMG_SIZE - bbox_height_px) / 2.0
-
-    coords = [
-        (
-            (p.x - min_x) * scale + offset_x,
-            (p.y - min_y) * scale + offset_y,
-        )
-        for p in trajectory
-    ]
-
-    draw = ImageDraw.Draw(img)
-    draw.line(coords, fill=255, width=2)
-    return img
-
-
-def generate_saliency_image(
-    item_type: str,
-    item_label: str,
-    trajectory: List[TrajectoryPoint],
-) -> Tuple[str, Optional[str], float, float]:
-    """
-    Build a saliency heatmap for the drawing, showing which pixels
-    influenced the CNN prediction most.
-
-    Returns:
-      (data_url_png, predicted_label, predicted_conf, match_conf_for_target)
-    """
-    if _quality_model is None:
-        raise RuntimeError("Quality model not loaded")
-
-    if not trajectory:
-        raise RuntimeError("Empty trajectory")
-
-    class_idx = letter_shape_to_class_index(item_type, item_label)
-    img = render_trajectory_to_image(trajectory)
-    x = _quality_transform(img).unsqueeze(0).to(_quality_device)
-    x.requires_grad_(True)
-
-    _quality_model.zero_grad()
-    logits = _quality_model(x)
-    probs = torch.softmax(logits, dim=1)[0]
-    pred_idx = int(torch.argmax(probs).item())
-    pred_conf = float(probs[pred_idx].item())
-    match_conf = float(probs[class_idx].item()) if class_idx is not None else 0.0
-
-    # grad of predicted logit w.r.t input pixels
-    score_logit = logits[0, pred_idx]
-    score_logit.backward()
-    grad = x.grad[0, 0]  # (28,28)
-    saliency = grad.abs()
-    max_val = float(saliency.max().item())
-    if max_val > 0:
-        saliency = saliency / max_val
-
-    sal_np = saliency.cpu().numpy()
-
-    # upscale to 224x224 and overlay as red heatmap
-    size = 224
-    base_img = img.resize((size, size)).convert("L")
-    base_rgb = Image.merge("RGB", (base_img, base_img, base_img))
-    heat = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(heat)
-
-    h_src, w_src = sal_np.shape
-    for y in range(size):
-        src_y = int(y * h_src / size)
-        for x in range(size):
-            src_x = int(x * w_src / size)
-            val = float(sal_np[src_y, src_x])
-            if val <= 0.05:
-                continue
-            alpha = int(80 + 175 * val)  # 80-255
-            red = 255
-            green = int(64 + 80 * (1.0 - val))
-            blue = 0
-            draw.point((x, y), (red, green, blue, alpha))
-
-    combined = Image.alpha_composite(base_rgb.convert("RGBA"), heat)
-
-    buf = BytesIO()
-    combined.save(buf, format="PNG")
-    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-
-    pred_label: Optional[str] = None
-    if pred_idx < NUM_LETTERS:
-        pred_label = chr(ord("A") + pred_idx)
-    else:
-        shape_idx = pred_idx - NUM_LETTERS
-        if 0 <= shape_idx < len(SHAPE_LABELS):
-            pred_label = SHAPE_LABELS[shape_idx]
-
-    data_url = f"data:image/png;base64,{b64}"
-    return data_url, pred_label, pred_conf, match_conf
-
-
-def shape_match_score(shape_name: str, trajectory: List[TrajectoryPoint]) -> float:
-    """
-    Heuristic [0..1] of how much the trajectory looks like a given SHAPE.
-    """
-    if not trajectory or shape_name not in SHAPE_LABELS:
-        return 0.0
-    if len(trajectory) < 5:
-        return 0.0
-
-    xs = [p.x for p in trajectory]
-    ys = [p.y for p in trajectory]
-
-    min_x, max_x = min(xs), max(xs)
-    min_y, max_y = min(ys), max(ys)
-    width = max_x - min_x
-    height = max_y - min_y
-    if width <= 0 or height <= 0:
-        return 0.0
-
-    aspect = min(width, height) / max(width, height)
-
-    def aspect_score_fn(a: float) -> float:
-        if a <= 0.4:
-            return 0.0
-        if a >= 0.9:
-            return 1.0
-        return (a - 0.4) / (0.9 - 0.4)
-
-    if shape_name == "CIRCLE":
-        cx = sum(xs) / len(xs)
-        cy = sum(ys) / len(ys)
-        rs = [math.hypot(x - cx, y - cy) for x, y in zip(xs, ys)]
-        r_mean = sum(rs) / len(rs)
-        if r_mean <= 0:
-            return 0.0
-        r_var = sum((r - r_mean) ** 2 for r in rs) / len(rs)
-        r_std = math.sqrt(r_var)
-        rel_std = r_std / r_mean
-        if rel_std >= 0.5:
-            radial_score = 0.0
-        else:
-            radial_score = 1.0 - (rel_std / 0.5)
-
-        return 0.6 * aspect_score_fn(aspect) + 0.4 * radial_score
-
-    seg_angles: List[float] = []
-    for i in range(1, len(trajectory)):
-        dx = trajectory[i].x - trajectory[i - 1].x
-        dy = trajectory[i].y - trajectory[i - 1].y
-        if dx == 0 and dy == 0:
-            continue
-        seg_angles.append(abs(math.atan2(dy, dx)))
-
-    if not seg_angles:
-        return 0.0
-
-    if shape_name == "SQUARE":
-        axis_scores = []
-        for ang in seg_angles:
-            mod = ang % (math.pi / 2)
-            dev = min(mod, (math.pi / 2) - mod)
-            if dev >= (math.pi / 8):
-                axis_scores.append(0.0)
-            else:
-                axis_scores.append(1.0 - dev / (math.pi / 8))
-        axis_align = sum(axis_scores) / len(axis_scores) if axis_scores else 0.0
-        return 0.5 * aspect_score_fn(aspect) + 0.5 * axis_align
-
-    if shape_name == "TRIANGLE" or shape_name == "STAR":
-        corners = 0
-        for i in range(1, len(trajectory) - 1):
-            x1 = trajectory[i].x - trajectory[i - 1].x
-            y1 = trajectory[i].y - trajectory[i - 1].y
-            x2 = trajectory[i + 1].x - trajectory[i].x
-            y2 = trajectory[i + 1].y - trajectory[i].y
-            if (x1 == 0 and y1 == 0) or (x2 == 0 and y2 == 0):
-                continue
-            dot = x1 * x2 + y1 * y2
-            mag1 = math.hypot(x1, y1)
-            mag2 = math.hypot(x2, y2)
-            if mag1 == 0 or mag2 == 0:
-                continue
-            cos_theta = max(min(dot / (mag1 * mag2), 1.0), -1.0)
-            angle = math.acos(cos_theta)
-            if angle > math.pi / 4:
-                corners += 1
-
-        if shape_name == "TRIANGLE":
-            return math.exp(-((corners - 3) ** 2) / 4.0)
-
-        if shape_name == "STAR":
-            return math.exp(-((corners - 8) ** 2) / 8.0)
-
-    return 0.0
-
-
-def compute_quality_score_and_match(
-    item_type: str,
-    item_label: str,
-    trajectory: List[TrajectoryPoint],
-):
-    """
-    Returns:
-      score (0..100)             -> final score (quality × match to target)
-      match_conf (0..1 or None)  -> raw CNN probability for the target class
-      match_pct (0..100 or None) -> nicer % version of match_conf
-      pred_label (str or None)   -> best letter/shape according to CNN
-      pred_conf (0..1 or None)   -> confidence of pred_label
-    """
-
-    # ===============================
-    # 1) Heuristic "quality" based on path length
-    # ===============================
-    heur = score_quality_placeholder(item_type, item_label, trajectory)
-
-    # If there is some drawing but heur is tiny, give a small floor so
-    # the child still gets a non-zero base score.
-    if trajectory and heur < 5.0:
-        heur = 20.0
-
-    # If no model or no trajectory: fallback to heuristics only
-    if _quality_model is None or not trajectory:
-        print(
-            f"[QUALITY] type={item_type} label={item_label} len={len(trajectory)} "
-            f"heur={heur:.2f} (model_off) match_conf=None pred_label=None pred_conf=None"
-        )
-        return heur, None, None, None, None
-
-    # ===============================
-    # 2) CNN prediction
-    # ===============================
-    class_idx = letter_shape_to_class_index(item_type, item_label)
-
-    img = render_trajectory_to_image(trajectory)
-    x = _quality_transform(img).unsqueeze(0).to(_quality_device)
-
-    with torch.no_grad():
-        logits = _quality_model(x)
-        probs = torch.softmax(logits, dim=1)[0]
-
-    best_idx = int(probs.argmax().item())
-    best_prob = float(probs[best_idx].item())
-
-    # Probability for the *target* class (= how close to chosen letter/shape)
-    target_prob: Optional[float]
-    if class_idx is not None:
-        target_prob = float(probs[class_idx].item())
-    else:
-        target_prob = None  # e.g. unknown label
-
-    # Decode best label for display
-    if best_idx < NUM_LETTERS:
-        pred_label = chr(ord("A") + best_idx)
-    else:
-        s_idx = best_idx - NUM_LETTERS
-        if 0 <= s_idx < len(SHAPE_LABELS):
-            pred_label = SHAPE_LABELS[s_idx]
-        else:
-            pred_label = f"IDX_{best_idx}"
-
-    # ===============================
-    # 3) Extra heuristic for SHAPES
-    # ===============================
-    shape_alignment: Optional[float] = None
-    if item_type.strip().upper() == "SHAPE":
-        canon = canonical_shape_label(item_label)
-        if canon is not None:
-            # 0..1: how round / square / triangular etc. the trajectory looks
-            shape_alignment = shape_match_score(canon, trajectory)
-
-    # ===============================
-    # 4) Turn CNN confidence → alignment factor [0.15 .. 1.0]
-    #    so score never collapses to 0 but still rewards correct letters most.
-    # ===============================
-    if target_prob is not None:
-        match_raw = max(0.0, min(1.0, target_prob))
-    else:
-        # If the label is weird, use the best class as a fallback
-        match_raw = max(0.0, min(1.0, best_prob))
-
-    # base_alignment grows with sqrt of probability:
-    #  - target_prob ~ 0.0  -> ~0.15 (child still gets some points)
-    #  - target_prob ~ 0.25 -> ~0.6
-    #  - target_prob ~ 0.60 -> ~0.85
-    base_alignment = 0.15 + 0.85 * math.sqrt(match_raw)
-
-    if shape_alignment is not None:
-        # For shapes we also blend in geometric similarity
-        alignment = min(1.0, 0.5 * base_alignment + 0.5 * shape_alignment)
-    else:
-        alignment = base_alignment
-
-    # ===============================
-    # 5) Final score: quality × alignment
-    # ===============================
-    score = float(max(0.0, min(100.0, heur * alignment)))
-    match_conf = target_prob
-    match_pct = match_raw * 100.0 if target_prob is not None else None
-
-    try:
-        mc = match_conf if match_conf is not None else 0.0
-        print(
-            f"[QUALITY] type={item_type} label={item_label} len={len(trajectory)} "
-            f"heur={heur:.2f} target_prob={mc:.6f} best_label={pred_label} best_prob={best_prob:.6f} "
-            f"alignment={alignment:.3f} score={score:.2f}"
-        )
-    except Exception:
-        pass
-
-    return score, match_conf, match_pct, pred_label, best_prob
 
 
 # load model at import
 _load_quality_model()
 
 # ------------------------------------------------------------------------------------
-# DEEP LEARNING: Face emotion from webcam snapshots (FER)
-# ------------------------------------------------------------------------------------
-
-try:
-    import fer as fer_module
-
-    FER = getattr(fer_module, "FER", None)
-    if FER is None:
-        print("[WARN] `fer` package imported but has no FER class. Face-based mood will be disabled.")
-except Exception as e:
-    FER = None
-    print(f"[WARN] Could not import `fer` package: {e}")
-
-_fer_detector = None
-if FER is not None:
-    try:
-        _fer_detector = FER(mtcnn=False)
-        print("[INFO] FER emotion model initialized.")
-    except Exception as e:
-        print(f"[WARN] Could not initialize FER: {e}")
-        _fer_detector = None
-else:
-    print("[WARN] `fer` library not installed or unusable. Face-based mood will not be inferred.")
-
-
-def _decode_base64_image(b64: str) -> Optional[np.ndarray]:
-    try:
-        if b64.startswith("data:image"):
-            _, b64 = b64.split(",", 1)
-        data = base64.b64decode(b64)
-        img = Image.open(BytesIO(data)).convert("RGB")
-        return np.array(img)
-    except Exception as e:
-        print(f"[WARN] Could not decode face snapshot: {e}")
-        return None
-
-
-def predict_mood_from_snapshots(face_snapshots: List[str]) -> Optional[str]:
-    if not face_snapshots or _fer_detector is None:
-        return None
-
-    emotions_sum: Dict[str, float] = {}
-    count = 0
-
-    for b64 in face_snapshots[:5]:
-        arr = _decode_base64_image(b64)
-        if arr is None:
-            continue
-
-        try:
-            res = _fer_detector.detect_emotions(arr)
-        except Exception as e:
-            print(f"[WARN] FER detection error: {e}")
-            continue
-
-        if not res:
-            continue
-
-        emo = res[0].get("emotions", {})
-        if not emo:
-            continue
-
-        count += 1
-        for k, v in emo.items():
-            emotions_sum[k] = emotions_sum.get(k, 0.0) + float(v)
-
-    if not emotions_sum or count == 0:
-        return None
-
-    for k in list(emotions_sum.keys()):
-        emotions_sum[k] /= count
-
-    best_label, best_val = max(emotions_sum.items(), key=lambda kv: kv[1])
-
-    mapping = {
-        "happy": "HAPPY",
-        "neutral": "NEUTRAL",
-        "sad": "SAD",
-        "angry": "ANGRY",
-        "fear": "FEAR",
-        "disgust": "DISGUST",
-        "surprise": "SURPRISED",
-    }
-    mood = mapping.get(best_label.lower(), best_label.upper())
-    print(f"[MOOD] FER predicted {mood} (p={best_val:.3f}) over {count} frames")
-    return mood
-
-
-# ------------------------------------------------------------------------------------
-# FastAPI APP
-# ------------------------------------------------------------------------------------
-
 app = FastAPI(title="Kid Drawing Coach API")
+app.add_middleware(LabBodyLimit)
+app.include_router(create_vision_router(
+    lambda: _quality_model,
+    current_quality_checkpoint,
+    letter_shape_to_class_index,
+    EVALUATION_DIR,
+))
+
+
+@app.get("/api/model/status")
+def model_status():
+    checkpoint = current_quality_checkpoint()
+    report = read_evaluation(EVALUATION_DIR, checkpoint)
+    return {
+        "loaded": _quality_model is not None,
+        "checkpoint_filename": checkpoint.get("filename", QUALITY_MODEL_PATH.name),
+        "model_version": checkpoint.get("architecture_version"),
+        "preprocessing_version": checkpoint["preprocessing_version"],
+        "device": str(_quality_device) if _quality_model is not None else None,
+        "num_classes": len(CLASS_NAMES),
+        "evaluation_artifacts_available": report.get("checkpoint_match") is True,
+        "initialization_error": _quality_error,
+    }
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000", "*"],
+    allow_origins=[
+        origin.strip() for origin in os.environ.get("KIDS_COACH_CORS_ORIGINS", "").split(",")
+        if origin.strip()
+    ],
+    allow_origin_regex=r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -865,33 +391,42 @@ def get_or_create_item(db: Session, item_type: str, label: str) -> PracticeItem:
     return item
 
 
-def build_coach_comment(score: float, shakiness: float, stress: float) -> str:
-    parts: List[str] = []
-
-    if score >= 80:
-        parts.append("Great job! Your drawing looks very good.")
-    elif score >= 50:
-        parts.append("Nice work! A bit more practice and it will be perfect.")
-    else:
-        parts.append("Keep trying, you’re learning! Let’s draw a bit slower next time.")
-
-    if shakiness > 0.6:
-        parts.append("Try to move your hand more smoothly without quick jumps.")
-    elif shakiness > 0.3:
-        parts.append("Your lines are okay, but you can make them even smoother.")
-
-    if stress > 0.6:
-        parts.append("Take a deep breath and relax, drawing should be fun 😊.")
-    elif stress < 0.3:
-        parts.append("You seem relaxed, that’s great for learning!")
-
-    return " ".join(parts)
+@app.exception_handler(RequestValidationError)
+async def handle_request_validation(_request: Request, exc: RequestValidationError):
+    # JSON error responses cannot echo NaN or infinity as numeric values.
+    detail = jsonable_encoder(
+        [{k: v for k, v in error.items() if k != "input"} for error in exc.errors()],
+        custom_encoder={float: lambda value: value if math.isfinite(value) else str(value)},
+    )
+    return JSONResponse(status_code=422, content={"detail": detail})
 
 
-class ExplainRequest(BaseModel):
+@app.get("/api/features")
+def features():
+    return {"experimental_expression": FER_ENABLED}
+
+
+def _metadata(attempt):
+    try:
+        value = json.loads(attempt.extra_json or "{}")
+        return value if isinstance(value, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _current_scores(attempts):
+    return [a.score for a in attempts if _metadata(a).get("scoring_version") == SCORING_VERSION]
+
+
+def _legacy_stress(attempts):
+    measured = [a.stress_level for a in attempts if "interaction" not in _metadata(a) and a.stress_level is not None]
+    return sum(measured) / len(measured) if measured else 0.
+
+
+class ExplainRequest(CanvasDimensions):
   item_type: str
   item_label: str
-  trajectory: List[TrajectoryPoint]
+  trajectory: List[TrajectoryPoint] = Field(max_length=8192)
 
 
 class ExplainResponseModel(BaseModel):
@@ -902,23 +437,20 @@ class ExplainResponseModel(BaseModel):
 
 
 @app.post("/api/explain", response_model=ExplainResponseModel)
-def explain_attempt(payload: ExplainRequest):
+def explain_attempt(payload: ExplainRequest, request: Request):
     if not payload.trajectory:
         raise HTTPException(status_code=400, detail="Empty trajectory")
     if _quality_model is None:
         raise HTTPException(
             status_code=503,
-            detail="Quality model not loaded on server.",
+            detail="Drawing explanations are unavailable until a compatible quality model is loaded.",
         )
 
-    try:
-        img_b64, pred_label, pred_conf, match_conf = generate_saliency_image(
-            payload.item_type,
-            payload.item_label,
-            payload.trajectory,
+    with lab_limiter.slot(request):
+        img_b64, pred_label, pred_conf, match_conf = legacy_saliency(
+            _quality_model, payload.trajectory, payload.canvas_size,
+            letter_shape_to_class_index(payload.item_type, payload.item_label),
         )
-    except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
     return ExplainResponseModel(
         saliency_image=img_b64,
@@ -932,97 +464,41 @@ def explain_attempt(payload: ExplainRequest):
 def create_attempt(payload: AttemptCreate, db: Session = Depends(get_db)):
     user = get_or_create_user(db, payload.user_name, payload.user_age)
     item = get_or_create_item(db, payload.item_type, payload.item_label)
-
-    duration = (payload.ended_at - payload.started_at).total_seconds()
-    shakiness = compute_shakiness(payload.trajectory)
-
-    # 1) Mood: FER on snapshots if any
-    mood = predict_mood_from_snapshots(payload.face_snapshots)
-
-    if not payload.face_snapshots:
-        print("[MOOD] No face snapshots received; falling back to NEUTRAL.")
-
-    # Fallback: explicit label from front if FER failed
-    if mood is None and payload.face_mood:
-        mood = payload.face_mood
-
-    # Final fallback so UI never shows Unknown
-    if mood is None:
-        mood = "NEUTRAL"
-
-    # 2) Stress from mood + shakiness
-    stress_from_face = simple_emotion_to_stress(mood)
-    stress_level = min(max(stress_from_face + shakiness * 0.5, 0.0), 1.0)
-
-    # 3) Drawing quality score (readability × match with selected item)
-    score, match_conf, match_pct, pred_label, pred_conf = compute_quality_score_and_match(
-        payload.item_type,
-        payload.item_label,
-        payload.trajectory,
-    )
-
-    success = score >= 40.0
-    coach_comment = build_coach_comment(score, shakiness, stress_level)
-
-    extra: Dict[str, Any] = {
-        "raw_face_mood_from_front": payload.face_mood,
-        "final_mood_used": mood,
-        "num_points": len(payload.trajectory),
-        "drawing_base64_saved": bool(payload.drawing_base64),
-        "num_face_snapshots": len(payload.face_snapshots),
-        "match_conf": match_conf,
-        "match_pct": match_pct,
-        "predicted_label": pred_label,
-        "predicted_label_conf": pred_conf,
-    }
-
+    index = letter_shape_to_class_index(payload.item_type, payload.item_label)
+    recognition = None
+    target_confidence = None
+    success = False
+    if _quality_model is not None and payload.trajectory and index is not None:
+        _, tensor = cnn_input(payload.trajectory, payload.canvas_size)
+        prediction = predict_tensor(_quality_model, tensor, index)
+        best = prediction["top_five"][0]
+        target_confidence = prediction["target_confidence"]
+        success = best["label"] == CLASS_NAMES[index] and best["confidence"] >= .5
+        recognition = {
+            "predicted_label": best["label"].split(":", 1)[1],
+            "predicted_confidence": best["confidence"],
+            "target_confidence": target_confidence,
+        }
+    # Retain the numeric legacy API field. In this increment it is classifier
+    # target probability only, and the drawing UI reports recognition separately.
+    score = 100 * target_confidence if target_confidence is not None else 0.
+    comment = ("Target recognized." if success else
+               "Try another drawing of the target." if recognition else "Drawing saved. Recognition unavailable.")
+    expression = experimental_expression(payload.face_expression_consent, payload.face_snapshots)
     attempt = Attempt(
-        user_id=user.id,
-        practice_item_id=item.id,
-        started_at=payload.started_at,
-        ended_at=payload.ended_at,
-        duration_seconds=duration,
-        score=score,
-        success=success,
-        num_corrections=payload.num_corrections,
-        num_undos=payload.num_undos,
-        shakiness=shakiness,
-        predicted_mood=mood,
-        stress_level=stress_level,
-        coach_comment=coach_comment,
-        extra_json=json.dumps(extra),
+        user_id=user.id, practice_item_id=item.id,
+        started_at=payload.started_at, ended_at=payload.ended_at,
+        duration_seconds=max(0., (payload.ended_at - payload.started_at).total_seconds()),
+        score=score, success=success, num_corrections=payload.num_corrections, num_undos=payload.num_undos,
+        shakiness=0., stress_level=0., predicted_mood=None, coach_comment=comment,
+        extra_json=json.dumps({"scoring_version": SCORING_VERSION, "recognition": recognition}),
     )
-
     db.add(attempt)
     db.commit()
     db.refresh(attempt)
-
-    try:
-        mc = match_conf if match_conf is not None else 0.0
-        pc = pred_conf if pred_conf is not None else 0.0
-        print(
-            f"[ATTEMPT] id={attempt.id}"
-            f" score={attempt.score:.2f}"
-            f" success={attempt.success}"
-            f" mood={attempt.predicted_mood}"
-            f" stress={attempt.stress_level:.2f}"
-            f" points={len(payload.trajectory)}"
-            f" snapshots={len(payload.face_snapshots)}"
-            f" target_prob={mc:.6f}"
-            f" pred_label={pred_label}"
-            f" pred_conf={pc:.6f}"
-        )
-    except Exception:
-        pass
-
-    return AttemptResponse(
-        id=attempt.id,
-        score=attempt.score,
-        success=attempt.success,
-        predicted_mood=attempt.predicted_mood,
-        stress_level=attempt.stress_level,
-        coach_comment=attempt.coach_comment,
-    )
+    return AttemptResponse(id=attempt.id, score=score, success=success, predicted_mood=None,
+                           stress_level=0., coach_comment=comment, recognition=recognition,
+                           experimental_expression=expression)
 
 
 @app.get("/api/stats/summary", response_model=SummaryStats)
@@ -1051,6 +527,8 @@ def get_summary_stats(user_name: Optional[str] = None, db: Session = Depends(get
 
     mood_counts: Dict[str, int] = {}
     for a in attempts:
+        if "interaction" in _metadata(a):
+            continue
         mood_val = a.predicted_mood or "UNKNOWN"
         mood_counts[mood_val] = mood_counts.get(mood_val, 0) + 1
 
@@ -1084,7 +562,8 @@ def get_progress_stats(user_name: Optional[str] = None, db: Session = Depends(ge
         total_attempts = len(bucket)
         total_time = sum(a.duration_seconds for a in bucket)
         avg_score = sum(a.score for a in bucket) / total_attempts
-        avg_stress = sum(a.stress_level for a in bucket) / total_attempts
+        avg_stress = _legacy_stress(bucket)
+        comparable = _current_scores(bucket)
         points.append(
             ProgressPoint(
                 date=date_str,
@@ -1092,6 +571,8 @@ def get_progress_stats(user_name: Optional[str] = None, db: Session = Depends(ge
                 total_attempts=total_attempts,
                 total_time_seconds=total_time,
                 avg_stress_level=avg_stress,
+                comparable_avg_score=sum(comparable) / len(comparable) if comparable else None,
+                comparable_attempts=len(comparable),
             )
         )
 
@@ -1128,6 +609,7 @@ class StudentInsightsResponse(BaseModel):
     frustrating_items: List[FrustratingItem]
     suggestions: List[SuggestionModel]
     gamification: StudentGamification
+    practice: dict[str, Any] = Field(default_factory=dict)
 
 
 def _compute_student_insights(
@@ -1141,139 +623,15 @@ def _compute_student_insights(
         .all()
     )
 
-    if not attempts:
-        gam = StudentGamification(
-            level=1,
-            stars=0,
-            badges=[],
-            today_attempts=0,
-            today_goal=5,
-        )
-        return StudentInsightsResponse(
-            user_name=user.name,
-            avg_score=0.0,
-            avg_stress=0.0,
-            success_rate=0.0,
-            frustrating_items=[],
-            suggestions=[],
-            gamification=gam,
-        )
-
-    total = len(attempts)
-    avg_score = sum(a.score for a in attempts) / total
-    avg_stress = sum(a.stress_level for a in attempts) / total
-    success_rate = sum(1 for a in attempts if a.success) / total * 100.0
-
-    # Count attempts for today
-    today = datetime.utcnow().date()
-    today_attempts = sum(1 for a in attempts if a.started_at.date() == today)
-
-    # Group by item
-    by_item: Dict[int, List[Attempt]] = {}
-    item_map: Dict[int, PracticeItem] = {}
-    for a in attempts:
-        pid = a.practice_item_id
-        by_item.setdefault(pid, []).append(a)
-        item_map[pid] = a.practice_item
-
-    frustrating: List[FrustratingItem] = []
-    letter_best_score: Dict[str, float] = {}
-    letter_counts: Dict[str, int] = {}
-
-    for pid, bucket in by_item.items():
-        item = item_map[pid]
-        n = len(bucket)
-        item_avg_score = sum(a.score for a in bucket) / n
-        item_avg_stress = sum(a.stress_level for a in bucket) / n
-
-        # frustration: low score + high stress + enough attempts
-        if item_avg_score < 50.0 and item_avg_stress > 0.5 and n >= 3:
-            frustrating.append(
-                FrustratingItem(
-                    item_type=item.item_type,
-                    label=item.label,
-                    attempts=n,
-                    avg_score=item_avg_score,
-                    avg_stress=item_avg_stress,
-                )
-            )
-
-        if item.item_type.upper() == "LETTER":
-            lbl = (item.label or "").strip().upper()
-            if not lbl:
-                continue
-            letter_counts[lbl] = letter_counts.get(lbl, 0) + n
-            best_old = letter_best_score.get(lbl, 0.0)
-            if item_avg_score > best_old:
-                letter_best_score[lbl] = item_avg_score
-
-    # Sort frustrating by "worst first"
-    frustrating.sort(
-        key=lambda f: (f.avg_stress, -f.avg_score),
-        reverse=True,
-    )
-
-    suggestions: List[SuggestionModel] = []
-    if frustrating:
-        for f in frustrating[:3]:
-            suggestions.append(
-                SuggestionModel(
-                    item_type=f.item_type,
-                    label=f.label,
-                    reason="High stress and low score. Good candidate for extra practice.",
-                )
-            )
-    else:
-        # fallback: suggest most frequently practiced letters
-        for lbl, cnt in sorted(
-            letter_counts.items(), key=lambda kv: kv[1], reverse=True
-        )[:3]:
-            suggestions.append(
-                SuggestionModel(
-                    item_type="LETTER",
-                    label=lbl,
-                    reason="Frequently practiced letter. Keep consolidating this skill.",
-                )
-            )
-
-    # Gamification
-    level = max(1, min(5, int(avg_score // 20) + 1))
-    stars = min(4, int(success_rate // 25))
-
-    badges: List[str] = []
-    avg_shakiness = sum(a.shakiness for a in attempts) / total
-
-    if avg_score >= 70.0 and total >= 10:
-        badges.append("Consistent Learner")
-    if avg_stress <= 0.35 and total >= 5:
-        badges.append("Calm Artist")
-    if avg_shakiness <= 0.35 and total >= 5:
-        badges.append("Smooth Lines")
-
-    mastered_letters = [
-        lbl
-        for lbl, s in letter_best_score.items()
-        if "A" <= lbl <= "F" and s >= 75.0
-    ]
-    if len(mastered_letters) >= 3:
-        badges.append("Letter Master A–F")
-
-    gam = StudentGamification(
-        level=level,
-        stars=stars,
-        badges=badges,
-        today_attempts=today_attempts,
-        today_goal=5,
-    )
-
+    count = len(attempts)
+    score = sum(row.score for row in attempts) / count if count else 0.
+    success = 100 * sum(row.success for row in attempts) / count if count else 0.
     return StudentInsightsResponse(
-        user_name=user.name,
-        avg_score=avg_score,
-        avg_stress=avg_stress,
-        success_rate=success_rate,
-        frustrating_items=frustrating,
-        suggestions=suggestions,
-        gamification=gam,
+        user_name=user.name, avg_score=score, avg_stress=_legacy_stress(attempts), success_rate=success,
+        frustrating_items=[], suggestions=[], gamification=StudentGamification(
+            level=max(1, min(5, int(score // 20) + 1)), stars=min(4, int(success // 25)),
+            badges=[], today_attempts=sum(row.started_at.date() == date.today() for row in attempts), today_goal=5,
+        ),
     )
 
 
@@ -1313,7 +671,7 @@ def get_stats_by_item(user_name: Optional[str] = None, db: Session = Depends(get
         avg_score = sum(a.score for a in bucket) / attempts_count
         success_rate = sum(1 for a in bucket if a.success) / attempts_count * 100.0
         avg_duration = sum(a.duration_seconds for a in bucket) / attempts_count
-        avg_stress = sum(a.stress_level for a in bucket) / attempts_count
+        avg_stress = _legacy_stress(bucket)
 
         items_stats.append(
             ItemStats(
@@ -1340,7 +698,7 @@ def get_users_with_stats(db: Session = Depends(get_db)):
         if atts:
             total = len(atts)
             avg_score = sum(a.score for a in atts) / total
-            avg_stress = sum(a.stress_level for a in atts) / total
+            avg_stress = _legacy_stress(atts)
             last_at = max(a.started_at for a in atts)
         else:
             total = 0
@@ -1357,6 +715,7 @@ def get_users_with_stats(db: Session = Depends(get_db)):
                 avg_score=avg_score,
                 avg_stress_level=avg_stress,
                 last_attempt_at=last_at,
+                comparable_avg_score=sum(comparable) / len(comparable) if (comparable := _current_scores(atts)) else None,
             )
         )
 
@@ -1380,6 +739,8 @@ def get_attempts_history(
     items: List[AttemptHistoryItem] = []
 
     for a, u, item in rows:
+        metadata = _metadata(a)
+        scoring_version = metadata.get("scoring_version")
         items.append(
             AttemptHistoryItem(
                 id=a.id,
@@ -1393,6 +754,7 @@ def get_attempts_history(
                 success=a.success,
                 predicted_mood=a.predicted_mood,
                 stress_level=a.stress_level,
+                scoring_version=scoring_version if isinstance(scoring_version, str) else "legacy",
             )
         )
 

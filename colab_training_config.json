@@ -1,0 +1,14 @@
+{
+  "epochs": 15,
+  "patience": 4,
+  "lr_patience": 2,
+  "learning_rate": 0.001,
+  "validation_fraction": 0.10,
+  "seed": 42,
+  "workers": 2,
+  "threads": 2,
+  "batch_size": 128,
+  "low_memory_batch_size": 64,
+  "low_memory_threshold_gib": 3,
+  "robustness_samples": 200
+}

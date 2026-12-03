@@ -7,6 +7,14 @@ python-multipart
 pillow
 torch
 torchvision
+matplotlib>=3.6
 tqdm
-fer
-opencv-python-headless
+# FER uses the contrib wheel; installing any second OpenCV wheel would share cv2 files.
+numpy>=1.26,<2
+opencv-contrib-python>=4.8,<4.12
+fer==25.10.3
+# FER 25.10.3 imports pkg_resources, which was removed in newer setuptools.
+setuptools>=77,<81
+# Newer FaceNet releases cap torch/torchvision below the Windows CUDA pair.
+facenet-pytorch==2.5.3
+tensorflow==2.20.0

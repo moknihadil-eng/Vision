@@ -1,0 +1,433 @@
+{
+  "source": "synthetic trajectories only",
+  "paired_severity_samples": true,
+  "noise": "Frame-to-frame jitter and small stroke gaps",
+  "deformation": "Shear, stretch and smooth wobble",
+  "confidence_threshold": 0.6157566905021667,
+  "threshold_source": "5th percentile of in-distribution validation max softmax",
+  "severity_levels": [
+    {
+      "corruption": "noise",
+      "level": "mild",
+      "severity": 0.45,
+      "samples": 800,
+      "accuracy": 1.0,
+      "balanced_accuracy": 1.0,
+      "macro_f1": 1.0,
+      "weighted_f1": 1.0,
+      "per_shape": [
+        {
+          "class": "SHAPE:CIRCLE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:SQUARE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:TRIANGLE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:STAR",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        }
+      ]
+    },
+    {
+      "corruption": "noise",
+      "level": "medium",
+      "severity": 1.0,
+      "samples": 800,
+      "accuracy": 1.0,
+      "balanced_accuracy": 1.0,
+      "macro_f1": 1.0,
+      "weighted_f1": 1.0,
+      "per_shape": [
+        {
+          "class": "SHAPE:CIRCLE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:SQUARE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:TRIANGLE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:STAR",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        }
+      ]
+    },
+    {
+      "corruption": "noise",
+      "level": "high",
+      "severity": 1.8,
+      "samples": 800,
+      "accuracy": 0.99875,
+      "balanced_accuracy": 0.99875,
+      "macro_f1": 0.9993734335839599,
+      "weighted_f1": 0.9993734335839599,
+      "per_shape": [
+        {
+          "class": "SHAPE:CIRCLE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:SQUARE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:TRIANGLE",
+          "precision": 1.0,
+          "recall": 0.995,
+          "f1": 0.9974937343358395,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:STAR",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        }
+      ]
+    },
+    {
+      "corruption": "deformation",
+      "level": "mild",
+      "severity": 0.45,
+      "samples": 800,
+      "accuracy": 1.0,
+      "balanced_accuracy": 1.0,
+      "macro_f1": 1.0,
+      "weighted_f1": 1.0,
+      "per_shape": [
+        {
+          "class": "SHAPE:CIRCLE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:SQUARE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:TRIANGLE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:STAR",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        }
+      ]
+    },
+    {
+      "corruption": "deformation",
+      "level": "medium",
+      "severity": 1.0,
+      "samples": 800,
+      "accuracy": 1.0,
+      "balanced_accuracy": 1.0,
+      "macro_f1": 1.0,
+      "weighted_f1": 1.0,
+      "per_shape": [
+        {
+          "class": "SHAPE:CIRCLE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:SQUARE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:TRIANGLE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:STAR",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        }
+      ]
+    },
+    {
+      "corruption": "deformation",
+      "level": "high",
+      "severity": 1.8,
+      "samples": 800,
+      "accuracy": 0.92875,
+      "balanced_accuracy": 0.92875,
+      "macro_f1": 0.9550484384708259,
+      "weighted_f1": 0.9550484384708259,
+      "per_shape": [
+        {
+          "class": "SHAPE:CIRCLE",
+          "precision": 1.0,
+          "recall": 0.895,
+          "f1": 0.9445910290237467,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:SQUARE",
+          "precision": 0.9411764705882353,
+          "recall": 0.96,
+          "f1": 0.9504950495049505,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:TRIANGLE",
+          "precision": 1.0,
+          "recall": 0.865,
+          "f1": 0.9276139410187667,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:STAR",
+          "precision": 1.0,
+          "recall": 0.995,
+          "f1": 0.9974937343358395,
+          "support": 200
+        }
+      ]
+    },
+    {
+      "corruption": "combined",
+      "level": "clean",
+      "severity": 0.0,
+      "samples": 800,
+      "accuracy": 1.0,
+      "balanced_accuracy": 1.0,
+      "macro_f1": 1.0,
+      "weighted_f1": 1.0,
+      "per_shape": [
+        {
+          "class": "SHAPE:CIRCLE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:SQUARE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:TRIANGLE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:STAR",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        }
+      ]
+    },
+    {
+      "corruption": "combined",
+      "level": "mild",
+      "severity": 0.45,
+      "samples": 800,
+      "accuracy": 1.0,
+      "balanced_accuracy": 1.0,
+      "macro_f1": 1.0,
+      "weighted_f1": 1.0,
+      "per_shape": [
+        {
+          "class": "SHAPE:CIRCLE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:SQUARE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:TRIANGLE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:STAR",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        }
+      ]
+    },
+    {
+      "corruption": "combined",
+      "level": "medium",
+      "severity": 1.0,
+      "samples": 800,
+      "accuracy": 1.0,
+      "balanced_accuracy": 1.0,
+      "macro_f1": 1.0,
+      "weighted_f1": 1.0,
+      "per_shape": [
+        {
+          "class": "SHAPE:CIRCLE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:SQUARE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:TRIANGLE",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:STAR",
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "support": 200
+        }
+      ]
+    },
+    {
+      "corruption": "combined",
+      "level": "high",
+      "severity": 1.8,
+      "samples": 800,
+      "accuracy": 0.865,
+      "balanced_accuracy": 0.865,
+      "macro_f1": 0.8874981301545961,
+      "weighted_f1": 0.8874981301545961,
+      "per_shape": [
+        {
+          "class": "SHAPE:CIRCLE",
+          "precision": 1.0,
+          "recall": 0.675,
+          "f1": 0.8059701492537313,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:SQUARE",
+          "precision": 0.757085020242915,
+          "recall": 0.935,
+          "f1": 0.8366890380313199,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:TRIANGLE",
+          "precision": 0.9828571428571429,
+          "recall": 0.86,
+          "f1": 0.9173333333333333,
+          "support": 200
+        },
+        {
+          "class": "SHAPE:STAR",
+          "precision": 0.99,
+          "recall": 0.99,
+          "f1": 0.99,
+          "support": 200
+        }
+      ]
+    }
+  ],
+  "rejection_challenges": {
+    "blank": {
+      "samples": 1,
+      "accepted_samples": 0,
+      "false_accept_rate": 0.0,
+      "mean_max_softmax": 0.6014158725738525,
+      "p95_max_softmax": 0.6014158725738525
+    },
+    "scribble": {
+      "samples": 800,
+      "accepted_samples": 611,
+      "false_accept_rate": 0.76375,
+      "mean_max_softmax": 0.7778952121734619,
+      "p95_max_softmax": 0.9983771443367004
+    },
+    "incomplete": {
+      "samples": 800,
+      "accepted_samples": 497,
+      "false_accept_rate": 0.62125,
+      "mean_max_softmax": 0.7008880376815796,
+      "p95_max_softmax": 0.9916117787361145
+    }
+  }
+}

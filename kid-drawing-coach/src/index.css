@@ -200,3 +200,25 @@ input:focus, select:focus {
   background: #f9fafb;
   text-align: left;
 }
+
+:root { --soft:#eeedf7; }
+button, select { min-height: 40px; cursor:pointer; padding:.4rem .7rem; }
+button:disabled { cursor:default; }
+[hidden] { display:none !important; }
+.foundation-options, .nt-capture-controls { display:flex; align-items:center; flex-wrap:wrap; gap:12px; }
+.nt-capture { display:grid; gap:10px; }
+.nt-capture-grid { display:grid; gap:12px; min-width:0; }
+.nt-capture-grid.has-camera { grid-template-columns:minmax(0,1fr) minmax(165px,29%); }
+.nt-drawing-surface { position:relative; grid-column:1; grid-row:1; max-width:750px; background:white; border:1px solid #c7d2e0; border-radius:12px; overflow:hidden; }
+.nt-camera-preview { grid-column:2; grid-row:1; min-width:0; }
+.nt-capture-status { margin-right:auto; }
+.nt-button { display:inline-flex; justify-content:center; align-items:center; gap:7px; }
+.nt-primary { background:#4338ca; color:white; border-color:transparent; }
+.nt-notice { margin:10px 0; padding:12px; background:#eff3ff; border-radius:8px; }
+.nt-notice-error { background:#fff0eb; }
+.vision-panel,.vision-workbench { background:white; margin:12px 0; padding:12px; border:1px solid #dbe2ed; border-radius:8px; }
+.vision-jump { display:flex; flex-wrap:wrap; gap:12px; }
+@media(max-width:620px) {
+  .nt-capture-grid.has-camera { grid-template-columns:minmax(0,1fr); }
+  .nt-camera-preview { grid-column:1; grid-row:2; max-width:320px; }
+}

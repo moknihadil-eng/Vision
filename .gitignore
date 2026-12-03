@@ -1,4 +1,8 @@
 .venv/
 __pycache__/
 data/
+artifacts/evaluation/
+artifacts/smoke/
+models/candidate_quality_cnn_v2.pth
+models/quality_cnn_v2.pth
 kid-drawing-coach/node_modules/
