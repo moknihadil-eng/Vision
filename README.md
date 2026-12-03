@@ -1,4 +1,4 @@
-# Kids Coach · Increment 1
+# Kids Coach · Visual Recognition & Model Training
 
 This foundation snapshot provides mouse, touch and MediaPipe camera drawing with independent strokes. Mouse and touch remain available with the camera off. The camera supports point, pinch and continuous modes, calibration and tracking diagnostics.
 
