@@ -76,7 +76,6 @@ export interface AttemptCreatePayload {
 }
 
 export interface AttemptResponse {
-  recognition?: { predicted_label: string; predicted_confidence: number; target_confidence: number } | null;
   id: number;
   score: number;
   success: boolean;

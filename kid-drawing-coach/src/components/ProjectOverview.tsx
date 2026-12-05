@@ -18,24 +18,24 @@ def create_attempt(payload: AttemptCreate, db: Session = Depends(get_db)):
     item = get_or_create_item(db, payload.item_type, payload.item_label)
 
     duration = (payload.ended_at - payload.started_at).total_seconds()
-    shakiness = compute_shakiness(payload.trajectory)
-
-    mood = predict_mood_from_snapshots(payload.face_snapshots)
-    if mood is None and payload.face_mood:
-        mood = payload.face_mood
-    if mood is None:
-        mood = "NEUTRAL"
-
-    stress = simple_emotion_to_stress(mood) + shakiness * 0.5
-
-    score, match_conf, match_pct, pred_label, pred_conf = compute_quality_score_and_match(
+    evaluation = assess_drawing(
         payload.item_type,
         payload.item_label,
         payload.trajectory,
+        payload.canvas_size,
     )
 
-    success = score >= 40.0
-    comment = build_coach_comment(score, shakiness, stress)
+    predict_drawing(evaluation, payload.trajectory, payload.canvas_size)
+    score = evaluation.quality
+    unfinished = {"missing_stroke", "missing_sections", "open_outline"}
+    success = evaluation.status == "correct" and score >= 70 and all(
+        error.code not in unfinished for error in evaluation.errors
+    )
+    interaction = analyze_interaction(
+        payload.trajectory, payload.canvas_size, duration,
+        payload.interaction_input, evaluation, comparable_history, success,
+    )
+    comment = interaction.recommendations[0].message
 
     attempt = Attempt(
         user_id=user.id,
@@ -45,9 +45,6 @@ def create_attempt(payload: AttemptCreate, db: Session = Depends(get_db)):
         duration_seconds=duration,
         score=score,
         success=success,
-        shakiness=shakiness,
-        predicted_mood=mood,
-        stress_level=stress,
         coach_comment=comment,
     )
     db.add(attempt)
@@ -61,18 +58,21 @@ def create_attempt(payload: AttemptCreate, db: Session = Depends(get_db)):
         predicted_mood=attempt.predicted_mood,
         stress_level=attempt.stress_level,
         coach_comment=attempt.coach_comment,
+        evaluation=evaluation,
+        interaction=interaction,
     )`;
 
 const TRAIN_SNIPPET = `from torch.utils.data import DataLoader, ConcatDataset
 from torchvision.datasets import EMNIST
 from torchvision import transforms
 
-from models.quality_cnn import QualityCNN
+from train_quality_model import QualityCNN
+from vision.preprocessing import center_foreground, image_to_tensor
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 transform_train = transforms.Compose([
-    transforms.Resize((28, 28)),
+    center_foreground,
     transforms.RandomRotation(degrees=8, fill=0),
     transforms.RandomAffine(
         degrees=0,
@@ -80,13 +80,12 @@ transform_train = transforms.Compose([
         scale=(0.9, 1.1),
         fill=0,
     ),
-    transforms.RandomHorizontalFlip(p=0.5),
-    transforms.ToTensor(),
+    image_to_tensor,
 ])
 
 transform_eval = transforms.Compose([
-    transforms.Resize((28, 28)),
-    transforms.ToTensor(),
+    center_foreground,
+    image_to_tensor,
 ])
 
 emnist_train = EmnistLettersDataset(
@@ -119,7 +118,8 @@ for epoch in range(num_epochs):
         loss.backward()
         optimizer.step()
 
-torch.save(model.state_dict(), "models/quality_cnn.pth")`;
+torch.save({"preprocessing_version": 2, "state_dict": model.state_dict()},
+           "models/candidate_quality_cnn_v2.pth")`;
 
 // Extra snippet used in the confusion-matrix / evaluation block
 const EVAL_SNIPPET = `from sklearn.metrics import confusion_matrix, classification_report
@@ -160,7 +160,7 @@ NUM_LETTERS = 26  # A..Z
 SHAPE_LABELS = ["CIRCLE", "SQUARE", "TRIANGLE", "STAR"]
 NUM_CLASSES = NUM_LETTERS + len(SHAPE_LABELS)
 
-QUALITY_MODEL_PATH = MODELS_DIR / "quality_cnn.pth"`;
+QUALITY_MODEL_PATH = MODELS_DIR / "candidate_quality_cnn_v2.pth"`;
 
 const LABEL_SNIPPET = `def build_label_mapping():
     label_to_index = {}
@@ -224,7 +224,7 @@ for epoch in range(1, EPOCHS + 1):
 
     if val_acc > best_acc:
         best_acc = val_acc
-        torch.save(model.state_dict(), QUALITY_MODEL_PATH)
+        torch.save({"preprocessing_version": 2, "state_dict": model.state_dict()}, QUALITY_MODEL_PATH)
         print(f"[INFO] Saved best model to {QUALITY_MODEL_PATH}")`;
 
 const systemBlocks = [
@@ -237,10 +237,9 @@ const systemBlocks = [
 const points: TrajectoryPoint[] = [];
 
 onHandLandmarks((landmarks, t) => {
-  const indexTip = landmarks[8]; // index finger tip
-  const xNorm = indexTip.x;      // 0..1
-  const yNorm = indexTip.y;      // 0..1
-  points.push({ x: xNorm, y: yNorm, t });
+  const pen = handPen.update(landmarks, t, videoAspect, pinchThresholds);
+  if (pen?.down) recorder.append(pen, t);
+  else recorder.endStroke();
 });`,
   },
   {
@@ -268,13 +267,13 @@ await createAttempt(payload);`,
   {
     id: 'fastapi',
     title: 'FastAPI Backend',
-    subtitle: 'Receives attempts, runs QualityCNN + FER and stores results in MySQL.',
+    subtitle: 'Receives attempts, evaluates drawing geometry and stores results in MySQL.',
     snippet: MAIN_SNIPPET,
   },
   {
     id: 'models',
-    title: 'QualityCNN + FER',
-    subtitle: 'CNN scores letters/shapes, FER estimates mood from face snapshots.',
+    title: 'QualityCNN',
+    subtitle: 'The CNN predicts a letter or shape. Drawing quality is scored independently.',
     snippet: `# render trajectory to 28x28 image
 img = render_trajectory_to_image(trajectory)
 x = transform(img).unsqueeze(0).to(device)
@@ -283,10 +282,7 @@ with torch.no_grad():
     logits = quality_cnn(x)
     probs = torch.softmax(logits, dim=1)
     best_idx = int(probs.argmax(dim=1))
-    best_prob = float(probs[0, best_idx])
-
-emotion = fer_detector.detect_emotions(face_image)
-mood_label = decode_emotion(emotion)`,
+    best_prob = float(probs[0, best_idx])`,
   },
   {
     id: 'db',
@@ -311,7 +307,7 @@ mood_label = decode_emotion(emotion)`,
   {
     id: 'dashboard',
     title: 'Teacher Dashboard',
-    subtitle: 'Aggregates attempts into per-student charts for score and stress.',
+    subtitle: 'Summarizes comparable drawing scores and observable interaction signals.',
     snippet: `const [summary, setSummary] = useState<SummaryStats | null>(null);
 
 useEffect(() => {
@@ -393,7 +389,7 @@ const ProjectOverview: React.FC = () => {
         >
           Many children struggle with handwriting, concentration and confidence.
           Kid Drawing Coach turns simple drawing exercises into measurable
-          signals: quality of strokes, stress level and progress over time. It
+          signals: stroke quality, observable interaction difficulty and progress over time. It
           gives teachers and parents a clear picture of how the child is doing,
           not just if the letter is “right or wrong”.
         </p>
@@ -425,7 +421,7 @@ const ProjectOverview: React.FC = () => {
               }}
             >
               <li>Objective scores for letters and shapes.</li>
-              <li>Stress trends to detect frustration early.</li>
+              <li>Repeated drawing difficulties and tracking issues.</li>
               <li>Reports per student &amp; per class.</li>
             </ul>
           </div>
@@ -450,7 +446,7 @@ const ProjectOverview: React.FC = () => {
               }}
             >
               <li>Fun, gamified practice at home.</li>
-              <li>Visual feedback about calm vs. stressful sessions.</li>
+              <li>Feedback based on observed drawing and tracking signals.</li>
               <li>Share simple PDF summaries with specialists.</li>
             </ul>
           </div>
@@ -474,7 +470,7 @@ const ProjectOverview: React.FC = () => {
                 margin: 0,
               }}
             >
-              <li>Fine-grained trajectory and mood data.</li>
+              <li>Stroke trajectories and versioned drawing metrics.</li>
               <li>Open CNN / FastAPI pipeline ready to extend.</li>
               <li>Ideal sandbox for explainable AI in education.</li>
             </ul>
@@ -599,7 +595,7 @@ const ProjectOverview: React.FC = () => {
             >
               <li>Converts air-drawing into a clean 28×28 image 🎯</li>
               <li>Uses a CNN to estimate how close it is to the target ✏️</li>
-              <li>Uses a face model to estimate mood and stress 🙂</li>
+              <li>Optional experimental face labels require guardian consent.</li>
               <li>Stores everything in a database for teachers 📚</li>
             </ul>
           </div>
@@ -633,7 +629,7 @@ const ProjectOverview: React.FC = () => {
                 marginBottom: 4,
               }}
             >
-              • See average scores and stress levels per student.
+              • See comparable scores and drawing difficulties per student.
             </p>
             <p
               style={{
@@ -817,7 +813,7 @@ const ProjectOverview: React.FC = () => {
               marginBottom: 4,
             }}
           >
-            Deep Learning for Face Emotion (Mood) 🙂
+            Experimental facial expression labels
           </div>
           <p
             style={{
@@ -827,8 +823,8 @@ const ProjectOverview: React.FC = () => {
             }}
           >
             We use the <code>fer</code> library, which wraps a pretrained facial
-            expression recognition model. While the child draws, we capture a
-            few webcam frames and feed them to FER.
+            expression classifier. The feature is off by default. With guardian
+            consent, up to three temporary frames can be analyzed for an attempt.
           </p>
           <ul
             style={{
@@ -838,9 +834,9 @@ const ProjectOverview: React.FC = () => {
               paddingLeft: 18,
             }}
           >
-            <li>Each frame is analyzed for emotions (happy, neutral, sad...)</li>
-            <li>Probabilities are averaged across time.</li>
-            <li>The strongest emotion becomes the final mood label.</li>
+            <li>The output is an experimental model label.</li>
+            <li>Missing or unusable frames produce an unavailable result.</li>
+            <li>Snapshots are discarded after analysis.</li>
           </ul>
           <p
             style={{
@@ -849,8 +845,8 @@ const ProjectOverview: React.FC = () => {
               marginTop: 6,
             }}
           >
-            The mood is converted to a stress level and combined with hand
-            shakiness to compute the final stress score used in the dashboard.
+            Interaction feedback uses drawing events, stroke geometry, and
+            comparable practice history. Facial expression labels are separate.
           </p>
 
           <pre
@@ -864,9 +860,7 @@ const ProjectOverview: React.FC = () => {
               overflowX: 'auto',
             }}
           >
-            {`mood = predict_mood_from_snapshots(face_snapshots)
-stress_from_face = simple_emotion_to_stress(mood)
-stress_level = min(max(stress_from_face + shakiness * 0.5, 0.0), 1.0)`}
+            {`expression = experimental_expression(guardian_consent, face_snapshots)`}
           </pre>
         </div>
       </div>
@@ -1167,7 +1161,7 @@ const result = await res.json();`}
               </li>
               <li>
                 These insights guide us to tune data augmentation and
-                preprocessing (for example, flipping or rotation) until the
+                preprocessing (for example, orientation correction) until the
                 matrix becomes cleaner.
               </li>
               <li>
@@ -1563,7 +1557,7 @@ const result = await res.json();`}
               </li>
               <li>
                 Whenever the validation accuracy improves, we save a new{' '}
-                <code>quality_cnn.pth</code>.
+                <code>candidate_quality_cnn_v2.pth</code>.
               </li>
               <li>
                 In one sentence: &quot;This loop is the teacher of the AI –

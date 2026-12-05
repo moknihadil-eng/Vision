@@ -34,13 +34,17 @@ from sqlalchemy.orm import declarative_base, relationship, sessionmaker, Session
 import torch
 
 from vision.preprocessing import CanvasDimensions, QUALITY_CHECKPOINT_NAME, TrajectoryPoint
-SCORING_VERSION = 'recognition-v2'
-
 from vision.model import CLASS_NAMES, LABEL_TO_INDEX, SHAPE_LABELS, QualityCNN, load_quality_checkpoint
 from vision.evaluation_view import read_evaluation
 from vision.explainability import checkpoint_info, cnn_input, legacy_saliency, predict_tensor
 from vision.lab_api import LabBodyLimit, create_vision_router, lab_limiter
+from vision.scoring import DEFAULT_CONFIG, SCORING_VERSION, DrawingAssessment, assess_drawing
 from vision.experimental_expression import ENABLED as FER_ENABLED, MAX_ENCODED_LENGTH, MAX_SNAPSHOTS, experimental_expression
+from vision.interaction_analysis import (
+    VERSION as INTERACTION_VERSION, InteractionAnalysis, InteractionInput, PracticeObservation,
+    analyze_interaction, summarize_practice,
+)
+
 # ------------------------------------------------------------------------------------
 # PATHS & CONSTANTS
 # ------------------------------------------------------------------------------------
@@ -157,6 +161,7 @@ class AttemptCreate(CanvasDimensions):
         default_factory=list, max_length=MAX_SNAPSHOTS,
     )
     face_expression_consent: StrictBool = False
+    interaction_input: InteractionInput | None = None
 
     trajectory: List[TrajectoryPoint] = Field(default_factory=list)
 
@@ -175,7 +180,8 @@ class AttemptResponse(BaseModel):
     predicted_mood: Optional[str]
     stress_level: float
     coach_comment: Optional[str]
-    recognition: dict[str, str | float | None] | None = None
+    evaluation: DrawingAssessment
+    interaction: InteractionAnalysis
     experimental_expression: str | None = None
 
 
@@ -241,6 +247,7 @@ class AttemptHistoryItem(BaseModel):
     predicted_mood: Optional[str]
     stress_level: float
     scoring_version: str = "legacy"
+    interaction: InteractionAnalysis | None = None
 
 
 # ------------------------------------------------------------------------------------
@@ -321,6 +328,18 @@ def letter_shape_to_class_index(item_type: str, item_label: str) -> Optional[int
         return LABEL_TO_INDEX.get(f"SHAPE:{name}")
 
     return None
+
+
+def predict_drawing(assessment: DrawingAssessment, trajectory, canvas_size):
+    if _quality_model is None or assessment.quality == 0:
+        return
+    target_index = letter_shape_to_class_index(assessment.target_type, assessment.target_label)
+    _, tensor = cnn_input(trajectory, canvas_size)
+    prediction = predict_tensor(_quality_model, tensor, target_index)
+    best = prediction["top_five"][0]
+    assessment.predicted_label = best["label"].split(":", 1)[1]
+    assessment.predicted_confidence = best["confidence"]
+    assessment.target_confidence = prediction["target_confidence"]
 
 
 # load model at import
@@ -414,6 +433,30 @@ def _metadata(attempt):
         return {}
 
 
+def _stored_interaction(metadata):
+    data = metadata.get("interaction")
+    if isinstance(data, dict) and data.get("version") in ("interaction-v1", INTERACTION_VERSION):
+        try:
+            return InteractionAnalysis.model_validate(data)
+        except ValueError:
+            pass
+    return None
+
+
+def _observation(attempt):
+    metadata = _metadata(attempt)
+    kind = attempt.practice_item.item_type.strip().upper()
+    label = attempt.practice_item.label.strip().upper()
+    index = letter_shape_to_class_index(kind, label)
+    if index is not None:
+        label = CLASS_NAMES[index].split(":", 1)[1]
+    return PracticeObservation(
+        kind, label, metadata.get("scoring_version", "legacy"), attempt.score, attempt.success,
+        metadata.get("recognition_status"), tuple(metadata.get("geometric_error_codes") or ()),
+        _stored_interaction(metadata),
+    )
+
+
 def _current_scores(attempts):
     return [a.score for a in attempts if _metadata(a).get("scoring_version") == SCORING_VERSION]
 
@@ -464,41 +507,97 @@ def explain_attempt(payload: ExplainRequest, request: Request):
 def create_attempt(payload: AttemptCreate, db: Session = Depends(get_db)):
     user = get_or_create_user(db, payload.user_name, payload.user_age)
     item = get_or_create_item(db, payload.item_type, payload.item_label)
-    index = letter_shape_to_class_index(payload.item_type, payload.item_label)
-    recognition = None
-    target_confidence = None
-    success = False
-    if _quality_model is not None and payload.trajectory and index is not None:
-        _, tensor = cnn_input(payload.trajectory, payload.canvas_size)
-        prediction = predict_tensor(_quality_model, tensor, index)
-        best = prediction["top_five"][0]
-        target_confidence = prediction["target_confidence"]
-        success = best["label"] == CLASS_NAMES[index] and best["confidence"] >= .5
-        recognition = {
-            "predicted_label": best["label"].split(":", 1)[1],
-            "predicted_confidence": best["confidence"],
-            "target_confidence": target_confidence,
-        }
-    # Retain the numeric legacy API field. In this increment it is classifier
-    # target probability only, and the drawing UI reports recognition separately.
-    score = 100 * target_confidence if target_confidence is not None else 0.
-    comment = ("Target recognized." if success else
-               "Try another drawing of the target." if recognition else "Drawing saved. Recognition unavailable.")
-    expression = experimental_expression(payload.face_expression_consent, payload.face_snapshots)
-    attempt = Attempt(
-        user_id=user.id, practice_item_id=item.id,
-        started_at=payload.started_at, ended_at=payload.ended_at,
-        duration_seconds=max(0., (payload.ended_at - payload.started_at).total_seconds()),
-        score=score, success=success, num_corrections=payload.num_corrections, num_undos=payload.num_undos,
-        shakiness=0., stress_level=0., predicted_mood=None, coach_comment=comment,
-        extra_json=json.dumps({"scoring_version": SCORING_VERSION, "recognition": recognition}),
+
+    duration = max(0., (payload.ended_at - payload.started_at).total_seconds())
+
+    target_index = letter_shape_to_class_index(payload.item_type, payload.item_label)
+    target_label = CLASS_NAMES[target_index].split(":", 1)[1] if target_index is not None else payload.item_label
+    assessment = assess_drawing(
+        payload.item_type,
+        target_label,
+        payload.trajectory,
+        payload.canvas_size,
     )
+    predict_drawing(assessment, payload.trajectory, payload.canvas_size)
+    score = assessment.quality
+    unfinished = {"missing_stroke", "missing_sections", "open_outline"}
+    success = (
+        assessment.status == "correct" and score >= DEFAULT_CONFIG.success_score
+        and all(error.code not in unfinished for error in assessment.errors)
+    )
+    match_conf = assessment.target_confidence
+    pred_label, pred_conf = assessment.predicted_label, assessment.predicted_confidence
+    recent = db.query(Attempt).filter(
+        Attempt.user_id == user.id, Attempt.practice_item_id == item.id, Attempt.ended_at <= payload.started_at,
+    ).order_by(Attempt.started_at.desc(), Attempt.id.desc()).limit(30).all()
+    interaction = analyze_interaction(
+        payload.trajectory, payload.canvas_size, duration, payload.interaction_input,
+        assessment, [_observation(a) for a in reversed(recent)], success,
+    )
+    expression = experimental_expression(payload.face_expression_consent, payload.face_snapshots)
+    coach_comment = interaction.recommendations[0].message
+
+    extra: Dict[str, Any] = {
+        "num_points": len(payload.trajectory),
+        "drawing_base64_saved": bool(payload.drawing_base64),
+        "match_conf": match_conf,
+        "match_pct": 100 * match_conf if match_conf is not None else None,
+        "predicted_label": pred_label,
+        "predicted_label_conf": pred_conf,
+        "scoring_version": assessment.scoring_version,
+        "component_scores": assessment.components,
+        "recognition_status": assessment.status,
+        "geometric_error_codes": [error.code for error in assessment.errors],
+        "interaction": interaction.model_dump(),
+    }
+
+    attempt = Attempt(
+        user_id=user.id,
+        practice_item_id=item.id,
+        started_at=payload.started_at,
+        ended_at=payload.ended_at,
+        duration_seconds=duration,
+        score=score,
+        success=success,
+        num_corrections=interaction.metrics["corrections"] if interaction.metrics["corrections"] is not None else payload.num_corrections,
+        num_undos=interaction.metrics["undos"] if interaction.metrics["undos"] is not None else payload.num_undos,
+        shakiness=0.0,  # Retired legacy field.
+        predicted_mood=None,
+        stress_level=0.0,  # Legacy numeric sentinel. New analytics never consume it.
+        coach_comment=coach_comment,
+        extra_json=json.dumps(extra),
+    )
+
     db.add(attempt)
     db.commit()
     db.refresh(attempt)
-    return AttemptResponse(id=attempt.id, score=score, success=success, predicted_mood=None,
-                           stress_level=0., coach_comment=comment, recognition=recognition,
-                           experimental_expression=expression)
+
+    try:
+        mc = match_conf if match_conf is not None else 0.0
+        pc = pred_conf if pred_conf is not None else 0.0
+        print(
+            f"[ATTEMPT] id={attempt.id}"
+            f" score={attempt.score:.2f}"
+            f" success={attempt.success}"
+            f" points={len(payload.trajectory)}"
+            f" target_prob={mc:.6f}"
+            f" pred_label={pred_label}"
+            f" pred_conf={pc:.6f}"
+        )
+    except Exception:
+        pass
+
+    return AttemptResponse(
+        id=attempt.id,
+        score=attempt.score,
+        success=attempt.success,
+        predicted_mood=attempt.predicted_mood,
+        stress_level=attempt.stress_level,
+        coach_comment=attempt.coach_comment,
+        evaluation=assessment,
+        interaction=interaction,
+        experimental_expression=expression,
+    )
 
 
 @app.get("/api/stats/summary", response_model=SummaryStats)
@@ -538,6 +637,7 @@ def get_summary_stats(user_name: Optional[str] = None, db: Session = Depends(get
         avg_score=avg_score,
         success_rate=success_rate,
         mood_counts=mood_counts,
+        practice=summarize_practice([_observation(a) for a in sorted(attempts, key=lambda a: (a.started_at, a.id))]) if user_name else {},
     )
 
 
@@ -564,6 +664,8 @@ def get_progress_stats(user_name: Optional[str] = None, db: Session = Depends(ge
         avg_score = sum(a.score for a in bucket) / total_attempts
         avg_stress = _legacy_stress(bucket)
         comparable = _current_scores(bucket)
+        difficulties = [entry.score for a in bucket if (entry := _stored_interaction(_metadata(a)))
+                        and entry.version == INTERACTION_VERSION and entry.score is not None]
         points.append(
             ProgressPoint(
                 date=date_str,
@@ -573,6 +675,7 @@ def get_progress_stats(user_name: Optional[str] = None, db: Session = Depends(ge
                 avg_stress_level=avg_stress,
                 comparable_avg_score=sum(comparable) / len(comparable) if comparable else None,
                 comparable_attempts=len(comparable),
+                avg_interaction_difficulty=sum(difficulties) / len(difficulties) if difficulties else None,
             )
         )
 
@@ -623,14 +726,37 @@ def _compute_student_insights(
         .all()
     )
 
-    count = len(attempts)
-    score = sum(row.score for row in attempts) / count if count else 0.
-    success = 100 * sum(row.success for row in attempts) / count if count else 0.
+    observations = [_observation(a) for a in attempts]
+    practice = summarize_practice(observations)
+    comparable = [(a, b) for a, b in zip(attempts, observations) if b.usable]
+    total = len(comparable)
+    avg_score = sum(a.score for a, _ in comparable) / total if total else 0.
+    success_rate = 100 * sum(a.success for a, _ in comparable) / total if total else 0.
+    game_score = avg_score if total or not attempts else sum(a.score for a in attempts) / len(attempts)
+    game_success = success_rate if total or not attempts else 100 * sum(a.success for a in attempts) / len(attempts)
+    today = datetime.utcnow().date()
+    badges = []
+    if total >= 10 and avg_score >= 70:
+        badges.append("Consistent Learner")
+    smoothness = []
+    for a, _ in comparable:
+        dimensions = _metadata(a).get("component_scores")
+        if isinstance(dimensions, dict):
+            smoothness.append(dimensions.get("stroke_smoothness"))
+    measured = [value for value in smoothness if isinstance(value, (int, float))]
+    if len(measured) >= 5 and sum(measured) / len(measured) >= 65:
+        badges.append("Smooth Lines")
+    mastered = {b.label for a, b in comparable if b.item_type == "LETTER" and b.label in "ABCDEF" and a.score >= 75}
+    if len(mastered) >= 3:
+        badges.append("Letter Master A–F")
     return StudentInsightsResponse(
-        user_name=user.name, avg_score=score, avg_stress=_legacy_stress(attempts), success_rate=success,
-        frustrating_items=[], suggestions=[], gamification=StudentGamification(
-            level=max(1, min(5, int(score // 20) + 1)), stars=min(4, int(success // 25)),
-            badges=[], today_attempts=sum(row.started_at.date() == date.today() for row in attempts), today_goal=5,
+        user_name=user.name, avg_score=avg_score, avg_stress=_legacy_stress(attempts), success_rate=success_rate,
+        frustrating_items=[], practice=practice,
+        suggestions=[SuggestionModel(item_type=r.evidence["item_type"], label=r.evidence["target"], reason=r.message)
+                     for r in practice["recommendations"] if "target" in r.evidence],
+        gamification=StudentGamification(
+            level=max(1, min(5, int(game_score // 20) + 1)), stars=min(4, int(game_success // 25)),
+            badges=badges, today_attempts=sum(a.started_at.date() == today for a in attempts), today_goal=5,
         ),
     )
 
@@ -755,6 +881,7 @@ def get_attempts_history(
                 predicted_mood=a.predicted_mood,
                 stress_level=a.stress_level,
                 scoring_version=scoring_version if isinstance(scoring_version, str) else "legacy",
+                interaction=_stored_interaction(metadata),
             )
         )
 

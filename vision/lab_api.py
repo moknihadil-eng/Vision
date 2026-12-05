@@ -12,11 +12,11 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import ConfigDict, Field
 
 from .evaluation_view import plot_bytes, read_evaluation
-from .explainability import architecture, cnn_input, input_payload, inspect_tensor
+from .explainability import architecture, cnn_input, input_payload, inspect_tensor, predict_tensor
 from .model import CLASS_NAMES
 from .preprocessing import CanvasDimensions, TrajectoryPoint
-from .templates import TEMPLATES
-from .error_localization import original_image
+from .robustness_lab import MAX_POINTS, Perturbation, perturb_trajectory, sample_trajectory
+from .scoring import assess_drawing
 
 MAX_BODY_BYTES = 512_000
 LAB_POST_PATHS = {"/api/vision/inspect", "/api/vision/compare"}
@@ -90,20 +90,6 @@ class LabLimiter:
 lab_limiter = LabLimiter()
 
 
-MAX_POINTS = 4096
-
-def sample_trajectory(key, canvas_size):
-    width, height = canvas_size
-    extent = .8 * min(width, height)
-    points = []
-    for index, stroke in enumerate(TEMPLATES[key][0]):
-        for x, y in stroke.points:
-            points.append(TrajectoryPoint(x=.5 + (x - .5) * extent / width,
-                                          y=.5 + (y - .5) * extent / height,
-                                          t=len(points) / 30, stroke_id=index))
-    return points
-
-
 class LabDrawing(CanvasDimensions):
     model_config = ConfigDict(extra="forbid")
     canvas_width: float = Field(default=500, ge=1, le=8192)
@@ -119,6 +105,10 @@ class InspectRequest(LabDrawing):
     saliency: Literal["none", "predicted", "target", "both"] = "none"
 
 
+class CompareRequest(LabDrawing):
+    perturbation: Perturbation = Field(default_factory=Perturbation)
+
+
 def create_vision_router(get_model, get_checkpoint, class_index, report_directory: Path):
     router = APIRouter(prefix="/api/vision")
 
@@ -128,7 +118,7 @@ def create_vision_router(get_model, get_checkpoint, class_index, report_director
             raise HTTPException(status_code=422, detail="Choose a known letter or shape.")
         key = CLASS_NAMES[index]
         points = sample_trajectory(key, payload.canvas_size) if payload.source == "reference" else payload.trajectory
-        return index, points
+        return index, key.split(":", 1)[1], points
 
     @router.post("/inspect")
     def inspect(payload: InspectRequest, request: Request):
@@ -136,17 +126,50 @@ def create_vision_router(get_model, get_checkpoint, class_index, report_director
             graph = architecture()
             if payload.layer not in {layer["name"] for layer in graph["layers"]}:
                 raise HTTPException(status_code=422, detail="Unknown CNN layer.")
-            index, points = drawing(payload)
+            index, label, points = drawing(payload)
             image, tensor = cnn_input(points, payload.canvas_size)
+            geometry = assess_drawing(payload.item_type, label, points, payload.canvas_size)
             model = get_model()
             return {
                 "architecture": graph, "checkpoint": get_checkpoint(), "input": input_payload(image),
-                "original": original_image(points, payload.canvas_size),
+                "original": geometry.original_image, "geometric_overlay": geometry.overlay_image,
                 "target": CLASS_NAMES[index], "source": payload.source,
                 "reason": "The trajectory has no ink." if not points else None,
                 "inspection": inspect_tensor(model, image, tensor, payload.layer, index, payload.saliency)
                 if model is not None and points else None,
             }
+
+    @router.post("/compare")
+    def compare(payload: CompareRequest, request: Request):
+        with lab_limiter.slot(request):
+            index, label, points = drawing(payload)
+            changed, changes = perturb_trajectory(points, payload.canvas_size, payload.perturbation)
+            model = get_model()
+
+            def evaluate(trajectory):
+                assessment = assess_drawing(payload.item_type, label, trajectory, payload.canvas_size)
+                pred = None
+                if model is not None and trajectory:
+                    _, tensor = cnn_input(trajectory, payload.canvas_size)
+                    pred = predict_tensor(model, tensor, index)
+                return {
+                    "image": assessment.original_image, "overlay": assessment.overlay_image, "quality": assessment.quality,
+                    "structure": assessment.components["structural_similarity"],
+                    "completeness": assessment.components["stroke_completeness"],
+                    "prediction": pred["top_five"][0] if pred else None,
+                    "target_confidence": pred["target_confidence"] if pred else None,
+                    "points": len(trajectory),
+                }
+
+            original = evaluate(points)
+            perturbed = original if changed == points else evaluate(changed)
+            delta = {key: round(perturbed[key] - original[key], 6)
+                     if perturbed[key] is not None and original[key] is not None else None
+                     for key in ("quality", "structure", "completeness", "target_confidence")}
+            delta["top_confidence"] = (round(perturbed["prediction"]["confidence"] - original["prediction"]["confidence"], 6)
+                                       if original["prediction"] and perturbed["prediction"] else None)
+            return {"target": CLASS_NAMES[index], "checkpoint": get_checkpoint(), "original": original,
+                    "perturbed": perturbed, "delta": delta, "seed": payload.perturbation.seed, "changes": changes}
 
     @router.get("/evaluation")
     def evaluation():
