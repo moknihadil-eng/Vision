@@ -46,7 +46,7 @@ Activation checks the checkpoint metadata and report SHA-256, then writes `model
 New-Item -ItemType Directory -Force artifacts/smoke | Out-Null
 $env:KIDS_COACH_DATABASE_URL = 'sqlite:///./artifacts/smoke/kidcoach.db'
 $env:KIDS_COACH_EVALUATION_DIR = Split-Path -Parent $report
-& $py -m uvicorn main:app --host 127.0.0.1 --port 8000
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start.ps1
 ```
 
-Start Vite with npm.cmd run dev from kid-drawing-coach and open its printed URL. If a previous API occupies port 8000, a separately started Vite frontend may still point to that older process. Confirm `/api/model/status` on port 8000 reports both `loaded` and `evaluation_artifacts_available` as true.
+Open the frontend URL printed by the launcher. If a previous API occupies port 8000, a separately started Vite frontend may still point to that older process. Confirm `/api/model/status` on the printed backend reports both `loaded` and `evaluation_artifacts_available` as true.

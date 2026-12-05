@@ -10,7 +10,7 @@ import type {
   StudentInsightsResponse,
 } from './types';
 import { consentedSnapshots } from './drawing/captureConsent';
-import type { Evaluation, Inspection, LabDrawing, ModelStatus, SaliencyMode } from './visionLabTypes';
+import type { Comparison, Evaluation, Inspection, LabDrawing, ModelStatus, Perturbation, SaliencyMode } from './visionLabTypes';
 
 const API_BASE = (import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000').replace(/\/$/, '');
 
@@ -18,7 +18,7 @@ export async function getModelStatus(signal: AbortSignal) {
   return handleResponse<ModelStatus>(await fetch(`${API_BASE}/api/model/status`, { signal }));
 }
 
-async function labPost<T>(action: 'inspect', payload: object): Promise<T> {
+async function labPost<T>(action: 'inspect' | 'compare', payload: object): Promise<T> {
   const res = await fetch(`${API_BASE}/api/vision/${action}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
   });
@@ -32,6 +32,10 @@ async function labPost<T>(action: 'inspect', payload: object): Promise<T> {
 
 export function inspectDrawing(drawing: LabDrawing, layer: string, saliency: SaliencyMode) {
   return labPost<Inspection>('inspect', { ...drawing, layer, saliency });
+}
+
+export function compareDrawings(drawing: LabDrawing, perturbation: Perturbation) {
+  return labPost<Comparison>('compare', { ...drawing, perturbation });
 }
 
 export async function getVisionEvaluation() {

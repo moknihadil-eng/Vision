@@ -1,150 +1,313 @@
 import { useEffect, useRef, useState } from 'react';
-import { createAttempt, getAttemptsHistory, getFeatures } from './api';
+import { createAttempt, getAttemptsHistory, getFeatures, getStudentInsights } from './api';
+import { adjacentExercise, attemptKey, exerciseKey, exerciseName, exerciseProgress, isCurrent, letters, type Exercise } from './exercises';
+import { PRODUCT_NAME } from './product';
+import { DRAWING_CANVAS, type AttemptHistoryItem, type AttemptResponse, type InputMode, type StudentInsightsResponse, type TrackingEvent, type TrajectoryPoint } from './types';
 import FingerDrawingCanvas, { type DrawingControls } from './components/FingerDrawingCanvas';
-import ProjectOverview from './components/ProjectOverview';
+import DrawingEvaluation, { drawingStrength } from './components/DrawingEvaluation';
+import PracticeLayout from './components/PracticeLayout';
+import Playground from './components/Playground';
+import StudentsDashboard from './components/StudentDashboard';
 import VisionLab from './components/VisionLab';
+import ProjectOverview from './components/ProjectOverview';
 import WebcamMoodTracker from './components/WebcamMoodTracker';
-import { DRAWING_CANVAS, type AttemptHistoryItem, type AttemptResponse, type TrajectoryPoint } from './types';
+import { ExerciseMark } from './components/ExerciseMark';
+import { Button, Dialog, Icon } from './components/Kit';
 
-const letters = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
-const shapes = ['CIRCLE', 'SQUARE', 'TRIANGLE', 'STAR'];
+type Mode = 'playground' | 'supervisor' | 'vision';
+type Profile = { name: string; age: number | '' };
+type StudentData = { name: string; history: AttemptHistoryItem[]; insights: StudentInsightsResponse | null; failed: boolean };
+const modes = [
+  { id: 'playground', label: 'Kids Playground', icon: 'home' },
+  { id: 'supervisor', label: 'Supervisor Dashboard', icon: 'chart' },
+  { id: 'vision', label: 'Vision Lab', icon: 'lab' },
+] as const;
+
+function readPreference(key: string) {
+  try { return window.localStorage.getItem(key); } catch { return null; }
+}
+function savePreference(key: string, value: string) {
+  try { window.localStorage.setItem(key, value); } catch { /* Preferences remain available for this session. */ }
+}
+function getProfile(): Profile {
+  try {
+    const saved = JSON.parse(readPreference('neurotrace.profile') ?? 'null');
+    if (typeof saved?.name === 'string' && saved.name.trim()) return { name: saved.name, age: typeof saved.age === 'number' ? saved.age : '' };
+  } catch { /* Use the prior default for a new browser. */ }
+  return { name: 'Amine', age: 8 };
+}
+function locationMode(): Mode {
+  const mode = location.hash.slice(1);
+  if (mode === 'supervisor') return mode;
+  return mode === 'vision' || mode.startsWith('vision-') ? 'vision' : 'playground';
+}
+const captureTelemetry = () => ({
+  corrections: 0, undos: 0, restarts: 0, pendingCorrection: false, pointCount: 0,
+  modes: new Set<InputMode>(), events: [] as TrackingEvent[], overflow: false,
+});
+
+function ProfileDialog({ profile, save, close }: { profile: Profile; save: (value: Profile) => void; close: () => void }) {
+  const [draft, setDraft] = useState(profile);
+  return <Dialog title="Student profile" onClose={close}>
+    <p>Use the same name to find your saved drawings.</p>
+    <form onSubmit={event => {
+      event.preventDefault();
+      if (draft.name.trim()) save({ ...draft, name: draft.name.trim() });
+    }}>
+      <label>Student name <input autoFocus required maxLength={100} value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></label>
+      <label>Age <input type="number" min={1} max={120} value={draft.age} onChange={event => setDraft({ ...draft, age: event.target.value === '' ? '' : Number(event.target.value) })} /></label>
+      <Button tone="primary" type="submit">Save student profile</Button>
+    </form>
+  </Dialog>;
+}
 
 export default function App() {
-  const [tab, setTab] = useState('draw');
-  const [name, setName] = useState('Amine');
-  const [age, setAge] = useState('');
-  const [kind, setKind] = useState<'LETTER' | 'SHAPE'>('LETTER');
-  const [label, setLabel] = useState('A');
-  const [run, setRun] = useState(() => ({ id: 0, wall: Date.now(), clock: performance.now() }));
-  const [result, setResult] = useState<AttemptResponse | null>(null);
-  const [history, setHistory] = useState<AttemptHistoryItem[]>([]);
-  const [historyReady, setHistoryReady] = useState(false);
+  const [profile, setProfile] = useState(getProfile);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [muted, setMuted] = useState(() => readPreference('neurotrace.sound') !== 'on');
+  const [mode, setMode] = useState(locationMode);
+  const [exercise, setExercise] = useState<Exercise>(letters[0]);
+  const [practicing, setPracticing] = useState(false);
+  const [run, setRun] = useState({ id: 0, wall: 0, clock: 0 });
   const [hasInk, setHasInk] = useState(false);
+  const [savedDrawing, setSavedDrawing] = useState({ exercise: letters[0], points: [] as TrajectoryPoint[] });
+  const [result, setResult] = useState<AttemptResponse | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [saved, setSaved] = useState({ kind, label, trajectory: [] as TrajectoryPoint[] });
-  const [enableExpression, setEnableExpression] = useState(false);
-  const [consent, setConsent] = useState(false);
-  const [snapshots, setSnapshots] = useState<string[]>([]);
-  const controls = useRef<DrawingControls>(null);
-  const video = useRef<HTMLVideoElement>(null);
-  const counters = useRef({ undos: 0, corrections: 0, awaitingInk: false, points: 0 });
+  const [error, setError] = useState<string | null>(null);
+  const [milestone, setMilestone] = useState<string | null>(null);
+  const [studentData, setStudentData] = useState<StudentData | null>(null);
+  const [revision, refreshProgress] = useState(0);
+  const [labFromDrawing, setLabFromDrawing] = useState(false);
+  const [expressionEnabled, setExpressionEnabled] = useState(false);
+  const [expressionConsent, setExpressionConsent] = useState(false);
+  const [faceSnapshots, setFaceSnapshots] = useState<string[]>([]);
+  const cameraVideoRef = useRef<HTMLVideoElement>(null);
+  const drawingControls = useRef<DrawingControls>(null);
+  const telemetry = useRef(captureTelemetry());
   const submitting = useRef(false);
+  const main = useRef<HTMLElement>(null);
+  const initialPage = useRef(true);
+
+  const data = studentData?.name === profile.name ? studentData : null;
+  const history = data?.history ?? [];
 
   useEffect(() => {
-    let live = true;
-    getFeatures().then(flags => { if (live) setEnableExpression(flags.experimental_expression); }).catch(() => {});
-    return () => { live = false; };
+    document.title = PRODUCT_NAME;
+    const sync = () => {
+      const next = locationMode();
+      if (next !== 'playground') {
+        setPracticing(false);
+        setExpressionConsent(false);
+        setFaceSnapshots([]);
+      }
+      setMode(next);
+    };
+    window.addEventListener('popstate', sync);
+    return () => window.removeEventListener('popstate', sync);
   }, []);
 
   useEffect(() => {
-    if (tab !== 'history' || !name.trim()) return;
-    let live = true;
-    getAttemptsHistory(name.trim()).then(items => {
-      if (live) { setHistory(items); setHistoryReady(true); }
-    }).catch(() => { if (live) setError('Could not read saved attempts.'); });
-    return () => { live = false; };
-  }, [tab, name]);
+    if (initialPage.current) { initialPage.current = false; return; }
+    main.current?.querySelector('h1')?.focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  }, [mode, practicing, exercise]);
 
-  function restart() {
+  useEffect(() => {
+    let active = true;
+    Promise.allSettled([getAttemptsHistory(profile.name), getStudentInsights(profile.name)]).then(([attempts, insights]) => {
+      if (!active) return;
+      setStudentData({
+        name: profile.name, history: attempts.status === 'fulfilled' ? attempts.value : [],
+        insights: insights.status === 'fulfilled' ? insights.value : null,
+        failed: attempts.status === 'rejected' || insights.status === 'rejected',
+      });
+    });
+    return () => { active = false; };
+  }, [profile.name, revision]);
+
+  useEffect(() => {
+    let active = true;
+    getFeatures().then(flags => { if (active) setExpressionEnabled(flags.experimental_expression); }).catch(() => {});
+    return () => { active = false; };
+  }, []);
+
+  function sound(message: string) {
+    if (muted || !('speechSynthesis' in window)) return;
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(new SpeechSynthesisUtterance(message));
+  }
+
+  function recordCurrentDrawing() {
+    const points = drawingControls.current?.getTrajectory();
+    if (points?.length) setSavedDrawing({ exercise, points });
+  }
+
+  function navigate(next: Mode, useDrawing = false) {
+    if (submitting.current) return;
+    recordCurrentDrawing();
+    if (practicing) {
+      setPracticing(false);
+      setExpressionConsent(false);
+      setFaceSnapshots([]);
+    }
+    setLabFromDrawing(useDrawing);
+    setMode(next);
+    const hash = next === 'playground' ? '' : `#${next}`;
+    if (location.hash !== hash) window.history.pushState(null, '', hash || location.pathname + location.search);
+  }
+
+  function start(next: Exercise, restart = false) {
+    if (submitting.current) return;
+    if (!restart) recordCurrentDrawing();
+    const previous = restart ? telemetry.current : null;
+    telemetry.current = {
+      ...captureTelemetry(), corrections: previous?.corrections ?? 0, undos: previous?.undos ?? 0,
+      restarts: previous ? previous.restarts + 1 : 0,
+    };
     const wall = Date.now(), clock = performance.now();
-    setRun(previous => ({id: previous.id + 1, wall, clock}));
-    setResult(null);
+    setRun(current => ({ id: current.id + 1, wall, clock }));
+    setExercise(next);
+    setPracticing(true);
     setHasInk(false);
-    setError('');
-    setConsent(false);
-    setSnapshots([]);
-    counters.current = { undos: 0, corrections: 0, awaitingInk: false, points: 0 };
+    setExpressionConsent(false);
+    setFaceSnapshots([]);
+    setResult(null);
+    setError(null);
+    if (!restart) sound(`Let’s draw ${exerciseName(next)}.`);
   }
 
-  function navigate(next: string) {
-    if (next === tab) return;
-    const trajectory = controls.current?.getTrajectory();
-    if (trajectory?.length) setSaved({kind, label, trajectory});
-    restart();
-    setHistoryReady(false);
-    setTab(next);
+  function updateProfile(next: Profile) {
+    if (next.name !== profile.name) {
+      setPracticing(false);
+      setMilestone(null);
+      setSavedDrawing({ exercise: letters[0], points: [] });
+      setExpressionConsent(false);
+      setFaceSnapshots([]);
+      setStudentData(null);
+    }
+    setProfile(next);
+    savePreference('neurotrace.profile', JSON.stringify(next));
+    setProfileOpen(false);
   }
 
-  async function submit() {
+  async function finish() {
     if (submitting.current || result) return;
-    const trajectory = controls.current?.getTrajectory() ?? [];
-    if (!trajectory.length || !name.trim()) return;
-    const ended = new Date(run.wall + performance.now() - run.clock).toISOString();
-    const { undos, corrections } = counters.current;
+    const points = drawingControls.current?.getTrajectory() ?? [];
+    if (!points.length) return;
     submitting.current = true;
+    const current = telemetry.current;
+    const elapsedMs = performance.now() - run.clock;
+    const inputModes = [...current.modes];
+    const trackingComplete = !current.overflow && current.events.length < 512;
+    const consent = expressionEnabled && expressionConsent;
     setBusy(true);
-    setError('');
+    setError(null);
+    setExpressionConsent(false);
+    setFaceSnapshots([]);
     try {
-      setResult(await createAttempt({
-        user_name: name.trim(), user_age: age === '' ? null : Number(age),
-        item_type: kind, item_label: label, started_at: new Date(run.wall).toISOString(), ended_at: ended,
-        num_corrections: corrections, num_undos: undos, face_mood: null, drawing_base64: null,
-        face_expression_consent: consent, face_snapshots: snapshots, trajectory, ...DRAWING_CANVAS,
-      }));
-      setSaved({kind, label, trajectory});
+      const response = await createAttempt({
+        user_name: profile.name, user_age: profile.age === '' ? null : profile.age,
+        item_type: exercise.type, item_label: exercise.label, trajectory: points, ...DRAWING_CANVAS,
+        started_at: new Date(run.wall).toISOString(),
+        ended_at: new Date(run.wall + elapsedMs).toISOString(),
+        num_corrections: current.corrections, num_undos: current.undos,
+        face_mood: null, drawing_base64: null, face_expression_consent: consent, face_snapshots: consent ? faceSnapshots : [],
+        interaction_input: {
+          corrections: current.corrections, undos: current.undos, restarts: current.restarts,
+          tracking_events: trackingComplete ? [...current.events, { state: 'completed', t: elapsedMs / 1000 }] : [],
+          tracking_events_complete: trackingComplete,
+          input_mode: inputModes.length > 1 ? 'mixed' : inputModes[0] ?? null,
+          input_modes: inputModes,
+        },
+      });
+      const key = exerciseKey(exercise);
+      const previous = history.filter(attempt => isCurrent(attempt) && attemptKey(attempt) === key);
+      const newMastery = response.success && !exerciseProgress(history).mastered.has(key) && previous.slice(0, 2).some(attempt => attempt.success);
+      const improved = previous.length && response.score >= Math.max(...previous.map(attempt => attempt.score)) + 5;
+      const achievement = response.evaluation?.scoring_version === 'geometry-v1' && data && !data.failed
+        ? newMastery ? `${exerciseName(exercise)} mastered` : improved ? `New personal best for ${exerciseName(exercise)}` : null
+        : null;
+      setMilestone(achievement);
+      setResult(response);
+      setSavedDrawing({ exercise, points });
+      sound(drawingStrength(response) || (response.success ? 'You completed the challenge!' : 'Your drawing is saved.'));
+      refreshProgress(value => value + 1);
     } catch {
-      setError('Your drawing is still on the canvas. Check the API and try again.');
+      setError('We couldn’t save your drawing. Your lines are still here. Try submitting again.');
     } finally {
       submitting.current = false;
-      setConsent(false);
-      setSnapshots([]);
       setBusy(false);
     }
   }
 
-  return <div className="app-root"><main className="screen">
-    <h1>Kids Coach</h1>
-    <nav aria-label="Main navigation" className="home-buttons">
-      {Object.entries({draw: 'Drawing coach', history: 'Saved attempts', vision: 'Vision Lab', project: 'Project overview'}).map(([key, text]) =>
-        <button key={key} type="button" aria-current={tab === key ? 'page' : undefined} disabled={busy} onClick={() => navigate(key)}>{text}</button>)}
-    </nav>
-    {(tab === 'draw' || tab === 'history') && <div className="card foundation-options">
-      <label>Student <input value={name} maxLength={100} onChange={e => { setName(e.target.value); setHistoryReady(false); }} disabled={busy} /></label>
-      <label>Age <input type="number" min={1} max={120} value={age} onChange={e => setAge(e.target.value)} disabled={busy} /></label>
-    </div>}
-    {tab === 'draw' && <section className="card">
-      <div className="foundation-options">
-        <label>Exercise <select value={kind} disabled={busy} onChange={e => {
-          const next = e.target.value as typeof kind; setKind(next); setLabel(next === 'LETTER' ? 'A' : 'CIRCLE'); restart();
-        }}><option value="LETTER">Letter</option><option value="SHAPE">Shape</option></select></label>
-        <label>Target <select value={label} disabled={busy} onChange={e => { setLabel(e.target.value); restart(); }}>
-          {(kind === 'LETTER' ? letters : shapes).map(value => <option key={value}>{value}</option>)}
-        </select></label>
+  return <>
+    <a className="nt-skip" href="#main-content" onClick={event => {
+      event.preventDefault();
+      main.current?.focus();
+    }}>Skip to content</a>
+    <header className="nt-header">
+      <div className="nt-header-inner">
+        <Button tone="quiet" className="nt-brand" disabled={busy} onClick={() => navigate('playground')}><span className="nt-brand-mark"><Icon name="trace" size={24} /></span>{PRODUCT_NAME}</Button>
+        <nav aria-label="Main navigation" className="nt-main-nav">
+          {modes.map(item => <Button tone="quiet" key={item.id} disabled={busy} aria-current={mode === item.id ? 'page' : undefined}
+            onClick={() => navigate(item.id)}><Icon name={item.icon} size={18} /><span>{item.label}</span></Button>)}
+        </nav>
+        <div className="nt-header-actions">
+          <Button tone="quiet" className="nt-sound" aria-label={muted ? 'Turn sound on' : 'Mute sound'} onClick={() => {
+            setMuted(!muted);
+            savePreference('neurotrace.sound', muted ? 'on' : 'off');
+            if (!muted) window.speechSynthesis?.cancel();
+          }}><Icon name={muted ? 'muted' : 'sound'} size={19} /></Button>
+          <Button tone="quiet" className="nt-profile" disabled={busy} onClick={() => setProfileOpen(true)} aria-label={`Student profile, ${profile.name}`}>
+            <span className="nt-avatar">{profile.name.slice(0, 1).toUpperCase()}</span><span>{profile.name}</span>
+          </Button>
+        </div>
       </div>
-      <h2>Draw {label}</h2>
-      <FingerDrawingCanvas active={!busy && !result} disabled={busy || Boolean(result)}
-        resetKey={run.id} startedAt={run.clock} controls={controls} cameraVideoRef={video}
-        onTrajectoryChange={points => {
-          const current = counters.current;
-          if (current.awaitingInk && points.length > current.points) { current.corrections++; current.awaitingInk = false; }
-          current.points = points.length;
-          setHasInk(points.length > 0);
-        }} />
-      <div className="actions-row">
-        <button disabled={!hasInk || busy || Boolean(result)} onClick={() => {
-          if (controls.current?.undoStroke()) { counters.current.undos++; counters.current.awaitingInk = true; }
-        }}>Undo</button>
-        <button disabled={busy} onClick={restart}>{result ? 'Draw again' : 'Clear'}</button>
-        <button disabled={busy || !hasInk || !!result || !name.trim()} onClick={() => void submit()}>{busy ? 'Checking drawing…' : 'Submit drawing'}</button>
-      </div>
-      {enableExpression && <details><summary>Guardian settings</summary>
-        <label><input type="checkbox" checked={consent} disabled={busy || Boolean(result)} onChange={e => {
-          setConsent(e.target.checked); if (!e.target.checked) setSnapshots([]);
-        }} /> I am the parent or guardian and consent to up to three temporary camera snapshots for this attempt.</label>
-        <WebcamMoodTracker active={!busy && !result} consent={consent} resetKey={run.id} onSnapshotsChange={setSnapshots} videoRef={video} />
-      </details>}
-      {result && <div role="status"><p>{result.coach_comment}</p>{result.recognition && <p>
-        Recognition {result.recognition.predicted_label} · {(result.recognition.predicted_confidence * 100).toFixed(2)}% CNN confidence
-      </p>}{result.experimental_expression && <p>Experimental camera label {result.experimental_expression}</p>}</div>}
-    </section>}
-    {tab === 'history' && <section className="card"><h2>Saved attempts</h2>
-      {!historyReady && !error && <p>Loading saved attempts…</p>}
-      {historyReady && !history.length && <p>No attempts for this student.</p>}
-      <ul>{history.map(row => <li key={row.id}>{row.item_label} · {new Date(row.started_at).toLocaleString()} · {row.success ? 'Completed' : 'Saved'} · {row.scoring_version ?? 'legacy'}</li>)}</ul>
-    </section>}
-    {tab === 'vision' && <VisionLab trajectory={saved.trajectory} itemType={saved.kind} itemLabel={saved.label} />}
-    {tab === 'project' && <ProjectOverview />}
-    {error && <p role="alert">{error}</p>}
-  </main></div>;
+    </header>
+    <main id="main-content" ref={main} tabIndex={-1}>
+      {mode === 'playground' && (practicing
+        ? <PracticeLayout exercise={exercise} hasInk={hasInk} busy={busy} completed={Boolean(result)} error={error}
+          goHome={() => navigate('playground')} onPick={start} clear={() => start(exercise, true)} submit={() => void finish()}
+          undo={() => { if (drawingControls.current?.undoStroke()) { telemetry.current.undos++; telemetry.current.pendingCorrection = true; } }}
+          renderCanvas={guide => <FingerDrawingCanvas active={!busy && !result} disabled={busy || Boolean(result)}
+            resetKey={run.id} startedAt={run.clock} controls={drawingControls} cameraVideoRef={cameraVideoRef}
+            guide={guide && !result ? <ExerciseMark exercise={exercise} dotted /> : undefined}
+            onTrajectoryChange={points => {
+              const current = telemetry.current;
+              if (current.pendingCorrection && points.length > current.pointCount) {
+                current.corrections++;
+                current.pendingCorrection = false;
+              }
+              current.pointCount = points.length;
+              setHasInk(points.length > 0);
+            }}
+            onInputMode={input => telemetry.current.modes.add(input)}
+            onTrackingEvent={event => {
+              if (submitting.current) return;
+              const current = telemetry.current;
+              if (current.events.length < 512) current.events.push(event);
+              else current.overflow = true;
+            }}
+          />}
+          feedback={result && <DrawingEvaluation result={result} exercise={exercise} milestone={milestone}
+            retry={() => start(exercise)} next={() => start(adjacentExercise(exercise, 1))} openLab={() => navigate('vision', true)} />}
+          guardian={expressionEnabled && <details className="nt-guardian"><summary>Guardian settings</summary>
+            <label className="nt-consent"><input type="checkbox" checked={expressionConsent} disabled={busy || Boolean(result)}
+              onChange={event => { setExpressionConsent(event.target.checked); if (!event.target.checked) setFaceSnapshots([]); }} />
+              I am the parent or guardian and consent to up to three temporary camera snapshots for this attempt.
+            </label>
+            <WebcamMoodTracker active={!busy && !result} consent={expressionConsent}
+              resetKey={run.id} onSnapshotsChange={setFaceSnapshots} videoRef={cameraVideoRef} />
+          </details>}
+        />
+        : <Playground name={profile.name} history={history} insights={data?.insights ?? null}
+          busy={!data} failed={data?.failed ?? false} milestone={milestone} onStart={start} />)}
+      {mode === 'supervisor' && <StudentsDashboard name={profile.name} age={profile.age} onStudentChange={updateProfile} />}
+      {mode === 'vision' && <div className="nt-page nt-lab-page" data-enter>
+        <VisionLab trajectory={savedDrawing.points} itemType={savedDrawing.exercise.type} itemLabel={savedDrawing.exercise.label} preferDrawing={labFromDrawing} />
+        <details className="nt-project"><summary>Project and scoring notes</summary><ProjectOverview /></details>
+      </div>}
+    </main>
+    {profileOpen && <ProfileDialog profile={profile} save={updateProfile} close={() => setProfileOpen(false)} />}
+  </>;
 }

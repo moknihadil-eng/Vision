@@ -13,7 +13,8 @@ from vision.evaluation_view import PNG_HEADER, plot_bytes, read_evaluation
 from vision.explainability import architecture, cnn_input, input_payload, inspect_tensor, predictions, predict_tensor
 from vision.lab_api import LabLimiter
 from vision.model import LABEL_TO_INDEX, QualityCNN
-from vision.lab_api import sample_trajectory
+from vision.preprocessing import TrajectoryPoint, strokes
+from vision.robustness_lab import MAX_POINTS, Perturbation, perturb_trajectory, sample_trajectory
 
 
 class CNNInspectionTests(unittest.TestCase):
@@ -86,6 +87,40 @@ class CNNInspectionTests(unittest.TestCase):
             self.assertEqual(predictions(torch.zeros(1, 30), None)["top_five"][0]["label"], "LETTER:A")
         finally:
             parameter.grad = None
+
+
+class RobustnessLabTests(unittest.TestCase):
+    def test_seeded_changes_and_identity(self):
+        points = sample_trajectory("SHAPE:STAR", (500, 300))
+        unchanged, changes = perturb_trajectory(points, (500, 300), Perturbation(seed=123))
+        self.assertEqual(unchanged, points)
+        self.assertEqual(changes["removed_points"], 0)
+        settings = Perturbation(rotation=22, scale=.9, translate_y=.08, jitter=.01, missing=.3, deformation=-.2, seed=813)
+        a = perturb_trajectory(points, (500, 300), settings)
+        b = perturb_trajectory(points, (500, 300), settings)
+        c = perturb_trajectory(points, (500, 300), settings.model_copy(update={"seed": 814}))
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, c)
+        self.assertTrue(0 < len(a[0]) <= MAX_POINTS)
+        self.assertGreater(a[1]["removed_points"], 0)
+        self.assertTrue(all(0 <= p.x <= 1 and 0 <= p.y <= 1 for p in a[0]))
+
+    def test_missing_middle_segment_creates_two_strokes_and_physical_rotation(self):
+        points = [TrajectoryPoint(x=.2, y=.5, t=0), TrajectoryPoint(x=.8, y=.5, t=1)]
+        changed, counts = perturb_trajectory(points, (500, 300), Perturbation(missing=.25, seed=4))
+        groups = list(strokes(changed))
+        self.assertEqual(len(groups), 2)
+        self.assertGreater(groups[1][0].x - groups[0][-1].x, .12)
+        self.assertGreater(counts["removed_points"], 0)
+        rotated, _ = perturb_trajectory(points, (500, 400), Perturbation(rotation=90))
+        self.assertAlmostEqual(rotated[0].x, rotated[1].x)
+        self.assertAlmostEqual((rotated[1].y - rotated[0].y) * 400, .6 * 500)
+
+    def test_clipped_section_never_bridges_strokes(self):
+        points = [TrajectoryPoint(x=x, y=y, t=i) for i, (x, y) in enumerate(((.5, .3), (.95, .5), (.5, .7)))]
+        changed, counts = perturb_trajectory(points, (500, 300), Perturbation(translate_x=.15))
+        self.assertGreater(counts["clipped_points"], 0)
+        self.assertEqual(len(list(strokes(changed))), 2)
 
 
 class LabBoundaryTests(unittest.TestCase):
